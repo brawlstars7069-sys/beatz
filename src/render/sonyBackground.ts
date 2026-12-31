@@ -687,12 +687,23 @@ export class SonyReactiveBackground {
       ctx.fillRect(pool.cx - pool.r, pool.cy - pool.r, pool.r * 2, pool.r * 2);
     }
 
-    // Subtle horizontal color-grade wash over the wave band so plum/silver/teal match wallpaper
-    const bandTop = Math.max(0, waveCenterY - 90);
-    const bandH = Math.min(h - bandTop, 190);
-    ctx.globalAlpha = 0.14 * waveAlphaScale;
-    ctx.fillStyle = tintGrad;
-    ctx.fillRect(0, bandTop, w, bandH);
+    // Seamless horizontal color-grade wash over the wave band (feathered vertically so zero hard edge!)
+    const bandTop = Math.max(0, waveCenterY - 96);
+    const bandBot = Math.min(h, waveCenterY + 112);
+    const bandH = bandBot - bandTop;
+    if (bandH > 10) {
+      // Mask tintGrad cleanly using per-slice feathered alpha bands
+      const sliceSteps = 12;
+      const sliceH = bandH / sliceSteps;
+      for (let k = 0; k < sliceSteps; k++) {
+        const vNorm = (k + 0.5) / sliceSteps;
+        const env = Math.sin(vNorm * Math.PI); // smooth 0 -> 1 -> 0 vertical bell
+        ctx.globalAlpha = 0.16 * env * env * waveAlphaScale;
+        ctx.fillStyle = tintGrad;
+        ctx.fillRect(0, bandTop + k * sliceH, w, sliceH + 1);
+      }
+      ctx.globalAlpha = 1;
+    }
 
     ctx.restore();
   }
