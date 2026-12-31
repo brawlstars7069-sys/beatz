@@ -373,4 +373,139 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     expect(chartSilent.events).toEqual([]);
     expect(validateChart(chartSilent).valid).toBe(true);
   });
+
+  it('creates combo tiles ONLY for ultra-fast repeats of the SAME sound', () => {
+    const addSnareHit = (buf: Float32Array, t0: number, amp = 0.72) => {
+      const rng = createPrng(11111); // identical noise burst => identical sound/timbre!
+      const start = Math.floor(t0 * SR);
+      const dur = Math.floor(0.055 * SR);
+      for (let i = 0; i < dur && start + i < buf.length; i++) {
+        const dt = i / SR;
+        const env = Math.exp(-dt * 42);
+        const body = Math.sin(2 * Math.PI * 240 * dt) * 0.45;
+        const noise = (rng() * 2 - 1) * 0.55;
+        buf[start + i] += (body + noise) * env * amp;
+      }
+    };
+
+    const addToneHit = (buf: Float32Array, t0: number, freq: number, amp = 0.65) => {
+      const start = Math.floor(t0 * SR);
+      const dur = Math.floor(0.07 * SR);
+      for (let i = 0; i < dur && start + i < buf.length; i++) {
+        const dt = i / SR;
+        const env = Math.exp(-dt * 28);
+        buf[start + i] += Math.sin(2 * Math.PI * freq * dt) * env * amp;
+      }
+    };
+
+    // 1. Slow same-sound snare repeat (every 0.26s, ~3.8 hits/s) -> ZERO combos, ordinary singles!
+    const slowSame = new Float32Array(SR * 12);
+    for (let t = 3.5; t < 10.5; t += 0.26) addSnareHit(slowSame, t);
+    for (const d of ['normal', 'hard', 'true_muzic'] as Difficulty[]) {
+      const chart = generateChartFromMono(slowSame, SR, {
+        trackId: `slow-same-${d}`,
+        title: 'Slow Same',
+        difficulty: d,
+      });
+      expect(chart.events.filter((e) => e.type === 'combo').length).toBe(0);
+      expect(chart.events.filter((e) => e.type === 'single').length).toBeGreaterThan(10);
+    }
+
+    // 2. Fast varied-pitch melody (every 0.095s, alternating very different frequencies) -> ZERO combos!
+    const fastVaried = new Float32Array(SR * 12);
+    const freqs = [220, 880, 330, 1480, 260, 1240, 392, 1760];
+    let idx = 0;
+    for (let t = 3.5; t < 6.0; t += 0.095) {
+      addToneHit(fastVaried, t, freqs[idx % freqs.length]);
+      idx++;
+    }
+    // Add anchor beats outside the burst so tempo tracker works cleanly
+    for (let t = 6.5; t < 11.0; t += 0.5) addToneHit(fastVaried, t, 180, 0.5);
+    const variedChart = generateChartFromMono(fastVaried, SR, {
+      trackId: 'fast-varied',
+      title: 'Fast Varied',
+      difficulty: 'normal',
+    });
+    expect(variedChart.events.filter((e) => e.type === 'combo').length).toBe(0);
+
+    // 3. Very fast same-sound snare roll (every 0.075s for 0.9s) -> GENERATES combo on normal & hard!
+    const fastSame = new Float32Array(SR * 12);
+    for (let t = 3.5; t < 5.0; t += 0.5) addSnareHit(fastSame, t, 0.6);
+    for (let t = 5.5; t < 6.4; t += 0.075) addSnareHit(fastSame, t, 0.85);
+    for (let t = 7.0; t < 11.0; t += 0.5) addSnareHit(fastSame, t, 0.6);
+
+    const normalRoll = generateChartFromMono(fastSame, SR, {
+      trackId: 'fast-same-normal',
+      title: 'Fast Same Normal',
+      difficulty: 'normal',
+    });
+    const hardRoll = generateChartFromMono(fastSame, SR, {
+      trackId: 'fast-same-hard',
+      title: 'Fast Same Hard',
+      difficulty: 'hard',
+    });
+    expect(normalRoll.events.some((e) => e.type === 'combo')).toBe(true);
+    expect(hardRoll.events.some((e) => e.type === 'combo')).toBe(true);
+    expect(validateChart(normalRoll).valid).toBe(true);
+    expect(validateChart(hardRoll).valid).toBe(true);
+  });
+
+  it('scales density strictly easy < normal < hard < true_muzic on fast 170 BPM track', () => {
+    const fastTrack = buildPolyphonicTrack(24, 170, 0.25);
+    const len = fastTrack.mono.length;
+    // Add crisp alternating 16th-note melody bursts (~88 ms spacing)
+    const beatPeriod = 60 / 170;
+    const rng = createPrng(555);
+    for (let t = 8.0; t < 16.0; t += beatPeriod * 0.25) {
+      const start = Math.floor(t * SR);
+      const dur = Math.floor(0.04 * SR);
+      const freq = 350 + (Math.floor(rng() * 6) * 220);
+      for (let i = 0; i < dur && start + i < len; i++) {
+        const dt = i / SR;
+        fastTrack.mono[start + i] += Math.sin(2 * Math.PI * freq * dt) * Math.exp(-dt * 45) * 0.55;
+      }
+    }
+
+    const easy = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'easy' });
+    const normal = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'normal' });
+    const hard = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'hard' });
+    const tm = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'true_muzic' });
+
+    for (const c of [easy, normal, hard, tm]) {
+      expect(validateChart(c).valid).toBe(true);
+    }
+
+    expect(normal.events.length).toBeGreaterThan(easy.events.length);
+    expect(hard.events.length).toBeGreaterThan(normal.events.length);
+    expect(tm.events.length).toBeGreaterThan(hard.events.length);
+  });
+
+  it('hits chronologically earliest pending tile on rapid same-lane streams in HitJudge', () => {
+    const chart: Chart = {
+      trackId: 'chrono-test',
+      title: 'Chrono Test',
+      difficulty: 'true_muzic',
+      bpm: 180,
+      beatOffset: 0,
+      beats: [5.0],
+      duration: 10,
+      events: [
+        { id: 1, time: 5.0, lanes: [0], type: 'single', duration: 0, taps: 0 },
+        { id: 2, time: 5.06, lanes: [0], type: 'single', duration: 0, taps: 0 },
+      ],
+      sectionEnergy: [],
+      sampleHopSec: 0.1,
+    };
+
+    const judge = new HitJudge(chart);
+    // Closer to 5.060s than 5.000s, yet BOTH are inside ±80ms — must hit 5.000s first!
+    judge.onLaneDown(0, 5.035);
+    expect(judge.runtimeEvents[0].state).toBe('hit');
+    expect(judge.runtimeEvents[1].state).toBe('pending');
+
+    judge.onLaneDown(0, 5.065);
+    expect(judge.runtimeEvents[1].state).toBe('hit');
+    expect(judge.stats.miss).toBe(0);
+    expect(judge.stats.combo).toBe(2);
+  });
 });

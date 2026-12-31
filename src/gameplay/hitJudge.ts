@@ -160,7 +160,8 @@ export class HitJudge {
       return;
     }
 
-    // 2. Find closest pending tile on this lane within ±TIMING_WINDOW_MS
+    // 2. Find chronologically EARLIEST pending tile on this lane within ±TIMING_WINDOW_MS
+    // (Prevents skipping an earlier tile during rapid hard / true muzic streams!)
     let best: RuntimeEvent | null = null;
     let bestAbsErr = Infinity;
 
@@ -173,9 +174,8 @@ export class HitJudge {
       // Combo tiles can also accept first tap anywhere inside their active window
       if (ev.type === 'combo') {
         if (time >= ev.time - WINDOW_SEC && time <= ev.time + ev.duration + WINDOW_SEC) {
-          const err = Math.abs(time - ev.time);
-          if (err < bestAbsErr) {
-            bestAbsErr = err;
+          if (!best || ev.time < best.event.time) {
+            bestAbsErr = Math.abs(time - ev.time);
             best = re;
           }
         }
@@ -183,9 +183,11 @@ export class HitJudge {
       }
 
       const absErr = Math.abs(time - ev.time);
-      if (absErr <= WINDOW_SEC && absErr < bestAbsErr) {
-        bestAbsErr = absErr;
-        best = re;
+      if (absErr <= WINDOW_SEC) {
+        if (!best || ev.time < best.event.time - 1e-4) {
+          bestAbsErr = absErr;
+          best = re;
+        }
       }
     }
 

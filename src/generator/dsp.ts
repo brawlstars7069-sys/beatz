@@ -3,6 +3,7 @@ import { computeMagnitudeSpectrum, createHannWindow, fftInPlace } from '../audio
 export const FFT_SIZE = 2048;
 export const HOP_SIZE = 512;
 export const MEL_BANDS = 40;
+export const TIMBRE_DIMS = 8;
 const MEL_MIN_HZ = 35;
 const MEL_MAX_HZ = 14000;
 
@@ -40,6 +41,26 @@ export interface AudioFeatures {
   sustainEnergy: Float32Array;
   /** Mid+high micro-onset density proxy for snare rolls / build-ups. */
   rollFlux: Float32Array;
+  /** Per-frame L2-normalized 8-band Mel timbre vector (length = frameCount * TIMBRE_DIMS). */
+  timbreVecs: Float32Array;
+}
+
+/**
+ * Cosine similarity [0..1] between two frames' 8-band L2-normalized Mel timbre vectors.
+ * High similarity (>= 0.88) indicates the same sound/instrument repeating.
+ */
+export function timbreCosineSimilarity(
+  timbreVecs: Float32Array,
+  frameA: number,
+  frameB: number,
+): number {
+  const offA = frameA * TIMBRE_DIMS;
+  const offB = frameB * TIMBRE_DIMS;
+  let dot = 0;
+  for (let i = 0; i < TIMBRE_DIMS; i++) {
+    dot += timbreVecs[offA + i] * timbreVecs[offB + i];
+  }
+  return Math.max(0, Math.min(1, dot));
 }
 
 interface MelFilter {
@@ -261,6 +282,7 @@ export function analyzeAudioFeatures(
   const centroid = new Float32Array(frameCount);
   const flatness = new Float32Array(frameCount);
   const sustainRaw = new Float32Array(frameCount);
+  const timbreVecs = new Float32Array(frameCount * TIMBRE_DIMS);
 
   const hzPerBin = sampleRate / FFT_SIZE;
   const bFlatLo = Math.max(1, Math.round(250 / hzPerBin));
@@ -298,6 +320,26 @@ export function analyzeAudioFeatures(
       const lm = Math.log1p(80 * e);
       melLog[m] = lm;
       melSortScratch[m] = lm;
+    }
+
+    // Pool 40 Mel log energies into 8 L2-normalized timbre bins for same-sound detection
+    const tOff = f * TIMBRE_DIMS;
+    let normSq = 0;
+    const binsPerDim = MEL_BANDS / TIMBRE_DIMS;
+    for (let d = 0; d < TIMBRE_DIMS; d++) {
+      let sum = 0;
+      const startM = d * binsPerDim;
+      for (let k = 0; k < binsPerDim; k++) {
+        sum += melLog[startM + k];
+      }
+      timbreVecs[tOff + d] = sum;
+      normSq += sum * sum;
+    }
+    if (normSq > 1e-8) {
+      const invNorm = 1 / Math.sqrt(normSq);
+      for (let d = 0; d < TIMBRE_DIMS; d++) {
+        timbreVecs[tOff + d] *= invNorm;
+      }
     }
 
     // Per-band SuperFlux without bass smearing
@@ -489,6 +531,7 @@ export function analyzeAudioFeatures(
     flatness,
     sustainEnergy,
     rollFlux,
+    timbreVecs,
   };
 }
 

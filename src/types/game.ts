@@ -1,4 +1,4 @@
-export type Difficulty = 'easy' | 'normal' | 'hard';
+export type Difficulty = 'easy' | 'normal' | 'hard' | 'true_muzic';
 
 export type TileType = 'single' | 'hold' | 'multi' | 'combo';
 

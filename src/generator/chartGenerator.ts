@@ -1,8 +1,8 @@
 import { GRACE_PERIOD_SEC, LANE_COUNT } from '../config/constants';
 import type { AnalysisProgress, Chart, ChartEvent, Difficulty } from '../types/game';
-import { trackBeatsDP } from './beatTracker';
+import { trackBeatsDP, type BeatTrackResult } from './beatTracker';
 import { sanitizeChartEvents } from './chartValidator';
-import { analyzeAudioFeatures, type AudioFeatures } from './dsp';
+import { analyzeAudioFeatures, timbreCosineSimilarity, type AudioFeatures } from './dsp';
 import { computeAudioFingerprint, createChartSeed, createPrng } from './prng';
 
 export interface GenerateChartOptions {
@@ -12,17 +12,18 @@ export interface GenerateChartOptions {
 }
 
 interface DifficultyProfile {
-  minBarNotes: number;
-  maxBarNotes: number;
   minIoiFloor: number;
   minIoiBeatFrac: number;
-  minSalience: number;
   minPeak: number;
+  minProminence: number;
+  /** Soft cap per 4-beat bar (Infinity = unthrottled). */
+  maxBarNotes: number;
   allowHold: boolean;
   minHoldSec: number;
   maxHoldSec: number;
   allowCombo: boolean;
-  comboMinCps: number;
+  /** Max inter-hit gap for a rapid same-sound run to qualify as a combo tile (sec). */
+  comboMaxIoiSec: number;
   comboMaxCps: number;
   comboCooldownSec: number;
   maxMultiLanes: number;
@@ -32,17 +33,16 @@ interface DifficultyProfile {
 
 const PROFILES: Record<Difficulty, DifficultyProfile> = {
   easy: {
-    minBarNotes: 2,
-    maxBarNotes: 4,
-    minIoiFloor: 0.36,
-    minIoiBeatFrac: 0.72,
-    minSalience: 0.08,
-    minPeak: 0.14,
+    minIoiFloor: 0.32,
+    minIoiBeatFrac: 0.65,
+    minPeak: 0.15,
+    minProminence: 0.11,
+    maxBarNotes: 5,
     allowHold: true,
     minHoldSec: 0.42,
     maxHoldSec: 1.4,
     allowCombo: false,
-    comboMinCps: 0,
+    comboMaxIoiSec: 0,
     comboMaxCps: 0,
     comboCooldownSec: 99,
     maxMultiLanes: 1,
@@ -50,54 +50,67 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
     dualSingleChance: 0,
   },
   normal: {
-    minBarNotes: 3,
-    maxBarNotes: 7,
-    minIoiFloor: 0.18,
-    minIoiBeatFrac: 0.42,
-    minSalience: 0.065,
-    minPeak: 0.12,
+    minIoiFloor: 0.14,
+    minIoiBeatFrac: 0.34,
+    minPeak: 0.10,
+    minProminence: 0.07,
+    maxBarNotes: 12,
     allowHold: true,
     minHoldSec: 0.38,
     maxHoldSec: 1.8,
     allowCombo: true,
-    comboMinCps: 3.4,
-    comboMaxCps: 4.8,
-    comboCooldownSec: 7.0,
+    comboMaxIoiSec: 0.135, // > ~7.4 hits/s same sound
+    comboMaxCps: 5.5,
+    comboCooldownSec: 4.5,
     maxMultiLanes: 2,
     multiThreshold: 0.72,
     dualSingleChance: 0.2,
   },
   hard: {
-    minBarNotes: 4,
-    maxBarNotes: 13,
-    minIoiFloor: 0.10,
-    minIoiBeatFrac: 0.21,
-    minSalience: 0.055,
-    minPeak: 0.10,
+    minIoiFloor: 0.085,
+    minIoiBeatFrac: 0.19,
+    minPeak: 0.085,
+    minProminence: 0.052,
+    maxBarNotes: 20,
     allowHold: true,
     minHoldSec: 0.36,
     maxHoldSec: 2.2,
     allowCombo: true,
-    comboMinCps: 5.2,
-    comboMaxCps: 7.0,
-    comboCooldownSec: 6.5,
+    comboMaxIoiSec: 0.090, // > ~11.1 hits/s same sound
+    comboMaxCps: 7.5,
+    comboCooldownSec: 4.5,
     maxMultiLanes: 4,
     multiThreshold: 0.58,
     dualSingleChance: 0.26,
   },
+  true_muzic: {
+    minIoiFloor: 0.045, // Unthrottled 45 ms spacing regardless of BPM!
+    minIoiBeatFrac: 0,
+    minPeak: 0.055,
+    minProminence: 0.032,
+    maxBarNotes: Infinity,
+    allowHold: true,
+    minHoldSec: 0.34,
+    maxHoldSec: 2.4,
+    allowCombo: true,
+    comboMaxIoiSec: 0.055, // > ~18.2 hits/s buzz roll / tremolo
+    comboMaxCps: 11.5,
+    comboCooldownSec: 4.5,
+    maxMultiLanes: 4,
+    multiThreshold: 0.52,
+    dualSingleChance: 0.32,
+  },
 };
 
-interface SubdivisionSlot {
+interface RawOnsetPeak {
+  frame: number;
+  rawTime: number;
+  time: number;
   barIndex: number;
-  beatIndex: number;
-  slotTime: number;
-  finalTime: number;
   isBeat: boolean;
   isDownbeat: boolean;
   metricalWeight: number;
-  searchWinSec: number;
-  peakFrame: number;
-  peakVal: number;
+  val: number;
   prominence: number;
   score: number;
   kick: number;
@@ -107,7 +120,20 @@ interface SubdivisionSlot {
   macroE: number;
   centroid: number;
   flatness: number;
-  rollFlux: number;
+}
+
+interface ComboRun {
+  startTime: number;
+  duration: number;
+  taps: number;
+  startFrame: number;
+  centroid: number;
+}
+
+function parabolicOffset(ym1: number, y0: number, yp1: number): number {
+  const denom = ym1 - 2 * y0 + yp1;
+  if (Math.abs(denom) < 1e-9) return 0;
+  return Math.max(-0.5, Math.min(0.5, 0.5 * (ym1 - yp1) / denom));
 }
 
 function downsampleEnergy(macroEnergy: Float32Array, hopSec: number): { values: number[]; hopSec: number } {
@@ -132,111 +158,266 @@ function localFloorPercentile(env: Float32Array, centerFrame: number, halfWin: n
   return vals[Math.floor(vals.length * 0.3)] ?? 0;
 }
 
-function measureSlot(
-  features: AudioFeatures,
-  barIndex: number,
-  beatIndex: number,
-  slotTime: number,
-  isBeat: boolean,
-  isDownbeat: boolean,
-  metricalWeight: number,
-  searchWinSec: number,
-  floorHalfWin: number,
-): SubdivisionSlot | null {
-  const n = features.frameCount;
-  const centerF = Math.round((slotTime - features.frameOffsetSec) / features.hopSec);
-  if (centerF < 0 || centerF >= n) return null;
+/**
+ * Finds the nearest tracked beat index <= t via binary search.
+ */
+function findPrevBeatIndex(beats: number[], t: number): number {
+  let lo = 0;
+  let hi = beats.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (beats[mid] <= t) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return hi;
+}
 
-  const winFrames = Math.max(1, Math.round(searchWinSec / features.hopSec));
-  const lo = Math.max(0, centerF - winFrames);
-  const hi = Math.min(n - 1, centerF + winFrames);
-
-  let peakF = centerF;
-  let peakVal = -1;
-  let maxKick = 0;
-  let maxMid = 0;
-  let maxLead = 0;
-  let maxAir = 0;
-
-  for (let f = lo; f <= hi; f++) {
-    const v = features.onsetEnv[f];
-    if (v > peakVal) {
-      peakVal = v;
-      peakF = f;
-    }
-    if (features.subKick[f] > maxKick) maxKick = features.subKick[f];
-    if (features.mid[f] > maxMid) maxMid = features.mid[f];
-    if (features.lead[f] > maxLead) maxLead = features.lead[f];
-    if (features.air[f] > maxAir) maxAir = features.air[f];
+/**
+ * Scores a raw onset time against the DP-tracked beat grid WITHOUT discarding off-grid hits.
+ */
+function alignWithBeatGrid(
+  rawTime: number,
+  beatTrack: BeatTrackResult,
+): { time: number; barIndex: number; isBeat: boolean; isDownbeat: boolean; metricalWeight: number } {
+  const beats = beatTrack.beats;
+  if (beats.length < 2) {
+    return {
+      time: rawTime,
+      barIndex: Math.floor(rawTime / Math.max(0.5, beatTrack.beatPeriod * 4)),
+      isBeat: false,
+      isDownbeat: false,
+      metricalWeight: 0.85,
+    };
   }
 
-  const floor = localFloorPercentile(features.onsetEnv, peakF, floorHalfWin);
-  const prominence = Math.max(0, peakVal - floor * 0.85);
+  const prevIdx = findPrevBeatIndex(beats, rawTime);
+  const k0 = Math.max(0, Math.min(beats.length - 1, prevIdx));
+  const b0 = beats[k0];
+  const b1 = k0 + 1 < beats.length ? beats[k0 + 1] : b0 + beatTrack.beatPeriod;
+  const dt = Math.max(0.2, Math.min(1.5, b1 - b0));
 
-  // Tight micro-timing lock: 70% musical grid + 30% exact transient peak (capped ±6 ms)
-  const peakTime = peakF * features.hopSec + features.frameOffsetSec;
-  const delta = Math.max(-0.02, Math.min(0.02, peakTime - slotTime));
-  const finalTime = slotTime + delta * 0.3;
+  // Check main beat (either b0 or b1)
+  const d0 = Math.abs(rawTime - b0);
+  const d1 = Math.abs(rawTime - b1);
+  if (d0 <= 0.030 || d1 <= 0.030) {
+    const beatIdx = d0 <= d1 ? k0 : Math.min(beats.length - 1, k0 + 1);
+    const beatTime = beats[beatIdx];
+    const barIndex = Math.floor((beatIdx - beatTrack.downbeatPhase + 4000) / 4);
+    const isDownbeat = ((beatIdx - beatTrack.downbeatPhase) % 4 + 4) % 4 === 0;
+    return {
+      time: 0.75 * rawTime + 0.25 * beatTime, // gentle 25% micro-pull
+      barIndex,
+      isBeat: true,
+      isDownbeat,
+      metricalWeight: isDownbeat ? 1.18 : 1.08,
+    };
+  }
 
-  const score = prominence * metricalWeight * (0.68 + 0.32 * peakVal);
+  const barIndex = Math.floor((k0 - beatTrack.downbeatPhase + 4000) / 4);
 
+  // Check 8th-note (0.5)
+  const halfTime = b0 + 0.5 * dt;
+  if (Math.abs(rawTime - halfTime) <= 0.026) {
+    return {
+      time: 0.80 * rawTime + 0.20 * halfTime, // gentle 20% pull
+      barIndex,
+      isBeat: false,
+      isDownbeat: false,
+      metricalWeight: 0.94,
+    };
+  }
+
+  // Check 16th-note (0.25, 0.75) or triplet (1/3, 2/3)
+  const subFracs = [0.25, 0.75, 1 / 3, 2 / 3];
+  for (const frac of subFracs) {
+    const st = b0 + frac * dt;
+    if (Math.abs(rawTime - st) <= 0.022) {
+      return {
+        time: rawTime,
+        barIndex,
+        isBeat: false,
+        isDownbeat: false,
+        metricalWeight: 0.86,
+      };
+    }
+  }
+
+  // Expressive off-grid hit (syncopation / vocal / rubato) — KEPT at exact audio time!
   return {
+    time: rawTime,
     barIndex,
-    beatIndex,
-    slotTime,
-    finalTime,
-    isBeat,
-    isDownbeat,
-    metricalWeight,
-    searchWinSec,
-    peakFrame: peakF,
-    peakVal,
-    prominence,
-    score,
-    kick: maxKick,
-    mid: maxMid,
-    lead: maxLead,
-    air: maxAir,
-    macroE: features.macroEnergy[peakF],
-    centroid: features.centroid[peakF],
-    flatness: features.flatness[peakF],
-    rollFlux: features.rollFlux[peakF],
+    isBeat: false,
+    isDownbeat: false,
+    metricalWeight: 0.78,
   };
 }
 
 /**
- * Computes summed onset energy near fractional subdivisions within one beat [b0, b1]
- * to choose straight 16ths vs triplet swing per beat on Hard.
+ * Extracts all genuine local onset maxima directly from onsetEnv with sub-frame precision.
  */
-function sumSubdivisionEnergy(
+function extractRawOnsetPeaks(
   features: AudioFeatures,
-  b0: number,
-  dt: number,
-  fracs: number[],
-): number {
+  beatTrack: BeatTrackResult,
+  duration: number,
+): RawOnsetPeak[] {
   const n = features.frameCount;
-  let total = 0;
-  for (const frac of fracs) {
-    const t = b0 + frac * dt;
-    const f = Math.round((t - features.frameOffsetSec) / features.hopSec);
-    let localMax = 0;
-    for (let d = -1; d <= 1; d++) {
-      const idx = f + d;
-      if (idx >= 0 && idx < n && features.onsetEnv[idx] > localMax) {
-        localMax = features.onsetEnv[idx];
-      }
-    }
-    total += localMax;
+  const env = features.onsetEnv;
+  const floorHalfWin = Math.max(6, Math.round(0.45 / features.hopSec));
+  const peaks: RawOnsetPeak[] = [];
+
+  for (let f = 2; f < n - 2; f++) {
+    const v = env[f];
+    if (v < 0.05) continue;
+    // Strict local maximum across ±2 frames (~±23 ms)
+    if (v < env[f - 1] || v < env[f + 1] || v < env[f - 2] || v < env[f + 2]) continue;
+    // Avoid picking flat plateau duplicates
+    if (v === env[f - 1]) continue;
+
+    const macroE = features.macroEnergy[f];
+    if (macroE < 0.04 && v < 0.12) continue;
+
+    const frac = parabolicOffset(env[f - 1], v, env[f + 1]);
+    const rawTime = Math.max(0, (f + frac) * features.hopSec + features.frameOffsetSec);
+    if (rawTime < GRACE_PERIOD_SEC || rawTime > duration - 0.35) continue;
+
+    const floor = localFloorPercentile(env, f, floorHalfWin);
+    const prominence = Math.max(0, v - floor * 0.85);
+    if (prominence < 0.025) continue;
+
+    const aligned = alignWithBeatGrid(rawTime, beatTrack);
+    const score = prominence * aligned.metricalWeight * (0.65 + 0.35 * v);
+
+    peaks.push({
+      frame: f,
+      rawTime,
+      time: aligned.time,
+      barIndex: aligned.barIndex,
+      isBeat: aligned.isBeat,
+      isDownbeat: aligned.isDownbeat,
+      metricalWeight: aligned.metricalWeight,
+      val: v,
+      prominence,
+      score,
+      kick: features.subKick[f],
+      mid: features.mid[f],
+      lead: features.lead[f],
+      air: features.air[f],
+      macroE,
+      centroid: features.centroid[f],
+      flatness: features.flatness[f],
+    });
   }
-  return total;
+
+  return peaks;
 }
 
 /**
- * Beat-Grid Salience-Priority Musical Chart Engine.
- * 1. Extracts 40-band Mel-SuperFlux envelopes with exact STFT center timestamps.
- * 2. Tracks beats via Daniel Ellis (2007) Dynamic Programming (handles non-integer BPM & drift).
- * 3. Scores musical subdivision slots bar-by-bar so strong beats ALWAYS beat weak noise.
- * 4. Classifies hold/combo/multi/single without clobbering upcoming beats.
+ * Detects ONLY genuine rapid repetitions of the SAME sound (high timbre cosine similarity
+ * and tight centroid stability relative to the opening hit) that are too fast for ordinary
+ * single tiles on the chosen difficulty.
+ */
+function detectSameSoundComboRuns(
+  rawPeaks: RawOnsetPeak[],
+  features: AudioFeatures,
+  profile: DifficultyProfile,
+): { combos: ComboRun[]; consumed: Set<number> } {
+  const combos: ComboRun[] = [];
+  const consumed = new Set<number>();
+  if (!profile.allowCombo || profile.comboMaxIoiSec <= 0) {
+    return { combos, consumed };
+  }
+
+  // Only consider strong clear hits for combo run detection
+  const eligibleIndices: number[] = [];
+  for (let i = 0; i < rawPeaks.length; i++) {
+    const p = rawPeaks[i];
+    if (p.val >= 0.20 && p.prominence >= 0.08) {
+      eligibleIndices.push(i);
+    }
+  }
+
+  let lastComboEnd = -999;
+  let ptr = 0;
+
+  while (ptr < eligibleIndices.length) {
+    const startIdx = eligibleIndices[ptr];
+    const startPeak = rawPeaks[startIdx];
+
+    if (startPeak.rawTime < lastComboEnd + profile.comboCooldownSec) {
+      ptr++;
+      continue;
+    }
+
+    const runIndices: number[] = [startIdx];
+    let curPtr = ptr + 1;
+
+    while (curPtr < eligibleIndices.length) {
+      const nextIdx = eligibleIndices[curPtr];
+      const prevPeak = rawPeaks[runIndices[runIndices.length - 1]];
+      const nextPeak = rawPeaks[nextIdx];
+      const gap = nextPeak.rawTime - prevPeak.rawTime;
+
+      if (gap > profile.comboMaxIoiSec) break;
+      if (gap < 0.032) {
+        // Ignore sub-32ms double-trigger artifact inside same attack
+        curPtr++;
+        continue;
+      }
+
+      // Limit max combo run length to 1.6s
+      if (nextPeak.rawTime - startPeak.rawTime > 1.6) break;
+
+      // Strict SAME-SOUND check anchored to the opening hit p_0 (blocks melody drifts!)
+      const sim = timbreCosineSimilarity(features.timbreVecs, startPeak.frame, nextPeak.frame);
+      const centDiff = Math.abs(nextPeak.centroid - startPeak.centroid);
+      if (sim < 0.88 || centDiff > 0.14) break;
+
+      runIndices.push(nextIdx);
+      curPtr++;
+    }
+
+    const lastPeak = rawPeaks[runIndices[runIndices.length - 1]];
+    const rawSpan = lastPeak.rawTime - startPeak.rawTime;
+
+    if (runIndices.length >= 4 && rawSpan >= 0.28) {
+      const duration = Math.max(0.5, Math.min(1.6, rawSpan + 0.06));
+      const maxPlayableTaps = Math.max(3, Math.floor(duration * profile.comboMaxCps));
+      const taps = Math.max(3, Math.min(maxPlayableTaps, runIndices.length));
+
+      combos.push({
+        startTime: startPeak.time,
+        duration,
+        taps,
+        startFrame: startPeak.frame,
+        centroid: startPeak.centroid,
+      });
+
+      // Mark all raw peaks inside this combo span (+ safety gap) as consumed
+      const consumeFrom = startPeak.rawTime - 0.04;
+      const consumeUntil = startPeak.rawTime + duration + 0.12;
+      for (let k = 0; k < rawPeaks.length; k++) {
+        if (rawPeaks[k].rawTime >= consumeFrom && rawPeaks[k].rawTime <= consumeUntil) {
+          consumed.add(k);
+        }
+      }
+
+      lastComboEnd = startPeak.rawTime + duration;
+      ptr = curPtr;
+    } else {
+      ptr++;
+    }
+  }
+
+  return { combos, consumed };
+}
+
+/**
+ * Hybrid Real-Onset + Beat-Guided Salience Musical Chart Engine.
+ * - Direct raw STFT peak picking (never misses syncopations, vocals, or fast fills).
+ * - Daniel Ellis (2007) DP beat tracker guides metrical salience and road beat lines.
+ * - Combo tiles fire ONLY on ultra-fast same-sound repetitions beyond single-tile speed.
+ * - Global salience thinning ensures strong beats always beat weak noise on every difficulty,
+ *   including unthrottled `true muzic` (down to 45 ms spacing).
  */
 export function generateChartFromMono(
   mono: Float32Array,
@@ -267,154 +448,95 @@ export function generateChartFromMono(
     duration,
   );
 
-  onProgress?.({ percent: 72, stage: 'Отбор музыкальных акцентов по тактам...' });
+  onProgress?.({ percent: 72, stage: 'Поиск реальных атак и повторов звука...' });
   const fingerprint = computeAudioFingerprint(mono);
   const seed = createChartSeed(trackId, difficulty, fingerprint);
   const rng = createPrng(seed);
 
-  const floorHalfWin = Math.max(6, Math.round(0.45 / features.hopSec));
-  const beats = beatTrack.beats;
-  const barMap = new Map<number, SubdivisionSlot[]>();
+  const rawPeaks = extractRawOnsetPeaks(features, beatTrack, duration);
 
-  const pushSlot = (slot: SubdivisionSlot | null) => {
-    if (!slot) return;
-    if (slot.finalTime < GRACE_PERIOD_SEC || slot.finalTime > duration - 0.35) return;
-    if (slot.macroE < 0.05 && slot.peakVal < 0.14) return;
-    if (slot.peakVal < profile.minPeak || slot.prominence < profile.minSalience) return;
-    let arr = barMap.get(slot.barIndex);
-    if (!arr) {
-      arr = [];
-      barMap.set(slot.barIndex, arr);
+  // 1. Detect strict same-sound ultra-fast combo runs BEFORE normal single selection
+  const { combos, consumed } = detectSameSoundComboRuns(rawPeaks, features, profile);
+
+  // 2. Global salience-priority thinning for remaining raw peaks (no tight Medium skipping!)
+  const minIoi = Math.max(profile.minIoiFloor, beatTrack.beatPeriod * profile.minIoiBeatFrac);
+  const eligiblePeaks: RawOnsetPeak[] = [];
+  for (let i = 0; i < rawPeaks.length; i++) {
+    if (consumed.has(i)) continue;
+    const p = rawPeaks[i];
+    if (p.val < profile.minPeak || p.prominence < profile.minProminence) continue;
+    eligiblePeaks.push(p);
+  }
+
+  eligiblePeaks.sort((a, b) => b.score - a.score);
+
+  const acceptedPeaks: RawOnsetPeak[] = [];
+  const barCounts = new Map<number, number>();
+
+  for (const p of eligiblePeaks) {
+    if (Number.isFinite(profile.maxBarNotes)) {
+      const cnt = barCounts.get(p.barIndex) ?? 0;
+      if (cnt >= profile.maxBarNotes) continue;
     }
-    arr.push(slot);
-  };
 
-  for (let k = 0; k < beats.length; k++) {
-    const b0 = beats[k];
-    const b1 = k + 1 < beats.length ? beats[k + 1] : b0 + beatTrack.beatPeriod;
-    const dt = b1 - b0;
-    const barIndex = Math.floor((k - beatTrack.downbeatPhase + 4000) / 4);
-    const isDownbeat = ((k - beatTrack.downbeatPhase) % 4 + 4) % 4 === 0;
-
-    // Main beat slot (highest metrical priority)
-    pushSlot(
-      measureSlot(
-        features,
-        barIndex,
-        k,
-        b0,
-        true,
-        isDownbeat,
-        isDownbeat ? 1.08 : 0.96,
-        0.032,
-        floorHalfWin,
-      ),
-    );
-
-    if (dt < 0.25 || dt > 1.2) continue;
-
-    // 8th-note off-beat slot
-    const halfWeight = difficulty === 'easy' ? 0.55 : 0.78;
-    pushSlot(
-      measureSlot(
-        features,
-        barIndex,
-        k,
-        b0 + 0.5 * dt,
-        false,
-        false,
-        halfWeight,
-        0.024,
-        floorHalfWin,
-      ),
-    );
-
-    // Hard: choose straight 16ths vs triplets per beat based on actual audio evidence
-    if (difficulty === 'hard') {
-      const e16 = sumSubdivisionEnergy(features, b0, dt, [0.25, 0.75]);
-      const eTri = sumSubdivisionEnergy(features, b0, dt, [1 / 3, 2 / 3]);
-      const subFracs = eTri > e16 * 1.18 ? [1 / 3, 2 / 3] : [0.25, 0.75];
-      for (const frac of subFracs) {
-        pushSlot(
-          measureSlot(
-            features,
-            barIndex,
-            k,
-            b0 + frac * dt,
-            false,
-            false,
-            0.58,
-            0.018,
-            floorHalfWin,
-          ),
-        );
+    // Enforce minIoi against already accepted stronger peaks
+    let tooClose = false;
+    for (let j = 0; j < acceptedPeaks.length; j++) {
+      if (Math.abs(acceptedPeaks[j].time - p.time) < minIoi) {
+        tooClose = true;
+        break;
       }
     }
+    if (tooClose) continue;
+
+    acceptedPeaks.push(p);
+    barCounts.set(p.barIndex, (barCounts.get(p.barIndex) ?? 0) + 1);
   }
 
-  // Bar-wise salience-priority selection (strong beats ALWAYS win over weak noise!)
-  const minIoi = Math.max(profile.minIoiFloor, beatTrack.beatPeriod * profile.minIoiBeatFrac);
-  const selectedSlots: SubdivisionSlot[] = [];
-  const barIndices = Array.from(barMap.keys()).sort((a, b) => a - b);
-
-  for (const barIdx of barIndices) {
-    const barSlots = barMap.get(barIdx)!;
-    const avgMacro = barSlots.reduce((s, x) => s + x.macroE, 0) / Math.max(1, barSlots.length);
-
-    // Scale notes-per-bar smoothly with section energy (verse vs chorus/drop)
-    const energyFactor = Math.min(1, Math.max(0, (avgMacro - 0.12) / 0.72));
-    const targetNotes = Math.max(
-      profile.minBarNotes,
-      Math.min(
-        profile.maxBarNotes,
-        Math.round(profile.minBarNotes + (profile.maxBarNotes - profile.minBarNotes) * energyFactor),
-      ),
-    );
-
-    // Sort descending by salience × metrical priority
-    barSlots.sort((a, b) => b.score - a.score);
-
-    const pickedInBar: SubdivisionSlot[] = [];
-    for (const slot of barSlots) {
-      if (pickedInBar.length >= targetNotes) break;
-
-      // Enforce minIoi against already picked slots in this bar AND previously picked global notes
-      const conflictsInBar = pickedInBar.some((p) => Math.abs(p.finalTime - slot.finalTime) < minIoi);
-      if (conflictsInBar) continue;
-
-      const conflictsPrevBar =
-        selectedSlots.length > 0 &&
-        Math.abs(slot.finalTime - selectedSlots[selectedSlots.length - 1].finalTime) < minIoi;
-      if (conflictsPrevBar) continue;
-
-      pickedInBar.push(slot);
-    }
-
-    pickedInBar.sort((a, b) => a.finalTime - b.finalTime);
-    for (const p of pickedInBar) {
-      selectedSlots.push(p);
-    }
-  }
-
-  selectedSlots.sort((a, b) => a.finalTime - b.finalTime);
+  acceptedPeaks.sort((a, b) => a.time - b.time);
 
   onProgress?.({ percent: 84, stage: 'Построение типов плиток и эргономики...' });
 
+  // Merge chronological stream of accepted peaks and pre-detected combo runs
+  type StreamItem =
+    | { kind: 'peak'; time: number; peak: RawOnsetPeak }
+    | { kind: 'combo'; time: number; combo: ComboRun };
+
+  const stream: StreamItem[] = [
+    ...acceptedPeaks.map((peak) => ({ kind: 'peak' as const, time: peak.time, peak })),
+    ...combos.map((combo) => ({ kind: 'combo' as const, time: combo.startTime, combo })),
+  ];
+  stream.sort((a, b) => a.time - b.time);
+
   const rawEvents: ChartEvent[] = [];
   let prevLane = Math.floor(rng() * LANE_COUNT);
+  let prevFrame = -1;
+  let sameLaneStreak = 0;
   let lastHand: 'L' | 'R' = prevLane < 2 ? 'L' : 'R';
-  let prevCentroid = selectedSlots[0]?.centroid ?? 0.5;
+  let prevCentroid = acceptedPeaks[0]?.centroid ?? 0.5;
   let lastTime = -1;
   let skipUntilTime = 0;
-  let lastComboTime = -999;
   let lastMultiTime = -999;
   let lastHoldTime = -999;
 
-  const chooseNextLane = (centroid: number, ioi: number): number => {
+  const chooseNextLane = (frame: number, centroid: number, ioi: number): number => {
     const delta = centroid - prevCentroid;
     prevCentroid = centroid;
 
-    // Fast passages alternate hands (L={0,1} <-> R={2,3}) for ergonomic playability
+    // Readable same-sound slow repeat (keeps repeating sound on same lane up to 3x!)
+    if (
+      prevFrame >= 0 &&
+      ioi >= 0.22 &&
+      Math.abs(delta) < 0.05 &&
+      sameLaneStreak < 2 &&
+      timbreCosineSimilarity(features.timbreVecs, prevFrame, frame) >= 0.92
+    ) {
+      sameLaneStreak++;
+      prevFrame = frame;
+      return prevLane;
+    }
+
+    // Fast streams alternate hands (L={0,1} <-> R={2,3}) for ergonomic playability
     if (ioi < 0.27) {
       const targetHand: 'L' | 'R' = lastHand === 'L' ? 'R' : 'L';
       const handLanes = targetHand === 'L' ? [0, 1] : [2, 3];
@@ -426,6 +548,8 @@ export function generateChartFromMono(
             : handLanes[rng() < 0.5 ? 0 : 1];
       lastHand = targetHand;
       prevLane = pick;
+      prevFrame = frame;
+      sameLaneStreak = 0;
       return pick;
     }
 
@@ -443,86 +567,61 @@ export function generateChartFromMono(
     if (target === prevLane && ioi < 0.55) {
       target = (prevLane + (rng() < 0.5 ? 1 : 3)) % LANE_COUNT;
     }
+    sameLaneStreak = target === prevLane ? sameLaneStreak + 1 : 0;
     lastHand = target < 2 ? 'L' : 'R';
     prevLane = target;
+    prevFrame = frame;
     return target;
   };
 
-  for (let i = 0; i < selectedSlots.length; i++) {
-    const s = selectedSlots[i];
-    if (s.finalTime < skipUntilTime) continue;
+  for (let i = 0; i < stream.length; i++) {
+    const item = stream[i];
+    if (item.time < skipUntilTime) continue;
 
-    const ioi = lastTime >= 0 ? s.finalTime - lastTime : 1.0;
-    const nextSlotTime = selectedSlots[i + 1]?.finalTime ?? duration - 0.3;
-    const gapToNext = nextSlotTime - s.finalTime;
+    const ioi = lastTime >= 0 ? item.time - lastTime : 1.0;
 
-    // 1. COMBO tile (only on genuine sustained mid+high roll / rapid burst build-up)
-    if (
-      profile.allowCombo &&
-      s.finalTime - lastComboTime >= profile.comboCooldownSec &&
-      s.rollFlux > 0.42 &&
-      s.finalTime + 1.0 < duration - 0.3
-    ) {
-      const maxComboFrames = Math.round(1.5 / features.hopSec);
-      let rollEndFrame = s.peakFrame;
-      for (let f = s.peakFrame + 1; f < Math.min(features.frameCount - 1, s.peakFrame + maxComboFrames); f++) {
-        if (features.rollFlux[f] >= 0.30) rollEndFrame = f;
-        else if ((f - rollEndFrame) * features.hopSec > 0.16) break;
-      }
-      const comboDur = Math.min(1.5, (rollEndFrame - s.peakFrame) * features.hopSec);
-
-      // Verify at least 3 actual elevated onset hits inside the roll span
-      let burstHits = 0;
-      let prevBurstF = -999;
-      for (let f = s.peakFrame; f <= rollEndFrame; f++) {
-        if (features.mid[f] + features.air[f] > 0.42 && f - prevBurstF >= Math.round(0.08 / features.hopSec)) {
-          burstHits++;
-          prevBurstF = f;
-        }
-      }
-
-      if (comboDur >= 0.65 && burstHits >= 3) {
-        const lane = chooseNextLane(s.centroid, ioi);
-        const targetCps =
-          profile.comboMinCps + (profile.comboMaxCps - profile.comboMinCps) * Math.min(1, s.rollFlux);
-        const taps = Math.max(3, Math.min(11, Math.round(comboDur * targetCps)));
-        rawEvents.push({
-          id: 0,
-          time: s.finalTime,
-          lanes: [lane],
-          type: 'combo',
-          duration: comboDur,
-          taps,
-        });
-        lastComboTime = s.finalTime;
-        lastTime = s.finalTime;
-        skipUntilTime = s.finalTime + comboDur + 0.16;
-        continue;
-      }
+    if (item.kind === 'combo') {
+      const c = item.combo;
+      const lane = chooseNextLane(c.startFrame, c.centroid, ioi);
+      rawEvents.push({
+        id: 0,
+        time: c.startTime,
+        lanes: [lane],
+        type: 'combo',
+        duration: c.duration,
+        taps: c.taps,
+      });
+      lastTime = c.startTime;
+      skipUntilTime = c.startTime + c.duration + 0.14;
+      continue;
     }
 
-    // 2. MULTI chord tile (only on genuine heavy cross-band downbeats / chorus impacts)
+    const p = item.peak;
+    const nextItemTime = stream[i + 1]?.time ?? duration - 0.3;
+    const gapToNext = nextItemTime - p.time;
+
+    // MULTI chord tile (heavy cross-band downbeats / chorus impacts)
     const crossBandScore =
-      Math.min(1, s.kick) * 0.45 + Math.min(1, s.mid) * 0.35 + Math.min(1, s.lead) * 0.2;
+      Math.min(1, p.kick) * 0.45 + Math.min(1, p.mid) * 0.35 + Math.min(1, p.lead) * 0.2;
 
     if (
       profile.maxMultiLanes >= 2 &&
-      s.finalTime - lastMultiTime >= (difficulty === 'hard' ? 0.52 : 0.9) &&
+      p.time - lastMultiTime >= (difficulty === 'true_muzic' ? 0.36 : difficulty === 'hard' ? 0.52 : 0.9) &&
       crossBandScore >= profile.multiThreshold &&
-      s.macroE >= 0.45 &&
-      (s.isDownbeat || (s.isBeat && s.peakVal > 0.8))
+      p.macroE >= 0.44 &&
+      (p.isDownbeat || (p.isBeat && p.val > 0.78))
     ) {
       let laneCount = 2;
-      if (profile.maxMultiLanes >= 3 && s.macroE > 0.68 && crossBandScore > 0.76 && s.isDownbeat) {
+      if (profile.maxMultiLanes >= 3 && p.macroE > 0.66 && crossBandScore > 0.74 && p.isDownbeat) {
         laneCount = 3;
       }
       if (
         profile.maxMultiLanes >= 4 &&
-        s.macroE > 0.82 &&
-        s.peakVal > 0.9 &&
-        s.isDownbeat &&
-        s.finalTime - lastMultiTime >= 3.0 &&
-        gapToNext >= 0.3
+        p.macroE > 0.80 &&
+        p.val > 0.88 &&
+        p.isDownbeat &&
+        p.time - lastMultiTime >= (difficulty === 'true_muzic' ? 2.0 : 3.0) &&
+        gapToNext >= 0.26
       ) {
         laneCount = 4;
       }
@@ -531,7 +630,7 @@ export function generateChartFromMono(
       if (laneCount === 4) {
         [0, 1, 2, 3].forEach((l) => chordLanes.add(l));
       } else {
-        const anchor = chooseNextLane(s.centroid, ioi);
+        const anchor = chooseNextLane(p.frame, p.centroid, ioi);
         chordLanes.add(anchor);
         while (chordLanes.size < laneCount) {
           const cand =
@@ -546,35 +645,35 @@ export function generateChartFromMono(
 
       rawEvents.push({
         id: 0,
-        time: s.finalTime,
+        time: p.time,
         lanes: Array.from(chordLanes).sort((a, b) => a - b),
         type: 'multi',
         duration: 0,
         taps: 0,
       });
-      lastMultiTime = s.finalTime;
-      lastTime = s.finalTime;
+      lastMultiTime = p.time;
+      lastTime = p.time;
       continue;
     }
 
-    // 3. HOLD tile (NEVER swallows an upcoming selected beat!)
+    // HOLD tile (NEVER swallows an upcoming accepted beat/combo!)
     if (
       profile.allowHold &&
-      s.flatness < 0.42 &&
-      s.finalTime - lastHoldTime >= (difficulty === 'easy' ? 1.4 : 1.1) &&
+      p.flatness < 0.42 &&
+      p.time - lastHoldTime >= (difficulty === 'easy' ? 1.4 : 1.0) &&
       gapToNext >= profile.minHoldSec + 0.16
     ) {
-      const peakSustain = features.sustainEnergy[s.peakFrame];
+      const peakSustain = features.sustainEnergy[p.frame];
       if (peakSustain > 0.22) {
         const maxHoldWindow = Math.min(profile.maxHoldSec, gapToNext - 0.14);
         const maxFrames = Math.round(maxHoldWindow / features.hopSec);
         const minHoldThresh = peakSustain * 0.55;
-        let holdEndFrame = s.peakFrame;
-        for (let f = s.peakFrame + 1; f < Math.min(features.frameCount - 1, s.peakFrame + maxFrames); f++) {
+        let holdEndFrame = p.frame;
+        for (let f = p.frame + 1; f < Math.min(features.frameCount - 1, p.frame + maxFrames); f++) {
           if (features.sustainEnergy[f] >= minHoldThresh) holdEndFrame = f;
           else break;
         }
-        let holdDur = (holdEndFrame - s.peakFrame) * features.hopSec;
+        let holdDur = (holdEndFrame - p.frame) * features.hopSec;
         holdDur = Math.min(holdDur, maxHoldWindow);
 
         if (holdDur >= profile.minHoldSec) {
@@ -583,28 +682,28 @@ export function generateChartFromMono(
           if (snappedDur >= profile.minHoldSec && snappedDur <= maxHoldWindow) {
             holdDur = snappedDur;
           }
-          const lane = chooseNextLane(s.centroid, ioi);
+          const lane = chooseNextLane(p.frame, p.centroid, ioi);
           rawEvents.push({
             id: 0,
-            time: s.finalTime,
+            time: p.time,
             lanes: [lane],
             type: 'hold',
             duration: holdDur,
             taps: 0,
           });
-          lastHoldTime = s.finalTime;
-          lastTime = s.finalTime;
-          skipUntilTime = s.finalTime + holdDur + 0.12;
+          lastHoldTime = p.time;
+          lastTime = p.time;
+          skipUntilTime = p.time + holdDur + 0.12;
           continue;
         }
       }
     }
 
-    // 4. Default SINGLE (plus occasional non-adjacent dual pair on strong accents)
-    const primaryLane = chooseNextLane(s.centroid, ioi);
+    // Default SINGLE (plus occasional non-adjacent dual pair on strong accents)
+    const primaryLane = chooseNextLane(p.frame, p.centroid, ioi);
     rawEvents.push({
       id: 0,
-      time: s.finalTime,
+      time: p.time,
       lanes: [primaryLane],
       type: 'single',
       duration: 0,
@@ -613,10 +712,10 @@ export function generateChartFromMono(
 
     if (
       profile.dualSingleChance > 0 &&
-      s.isBeat &&
-      s.kick > 0.55 &&
-      s.lead > 0.45 &&
-      s.macroE > 0.45 &&
+      p.isBeat &&
+      p.kick > 0.55 &&
+      p.lead > 0.45 &&
+      p.macroE > 0.45 &&
       rng() < profile.dualSingleChance
     ) {
       const validPartners = [0, 1, 2, 3].filter((l) => Math.abs(l - primaryLane) >= 2);
@@ -624,7 +723,7 @@ export function generateChartFromMono(
       if (partner !== undefined) {
         rawEvents.push({
           id: 0,
-          time: s.finalTime,
+          time: p.time,
           lanes: [partner],
           type: 'single',
           duration: 0,
@@ -633,7 +732,7 @@ export function generateChartFromMono(
       }
     }
 
-    lastTime = s.finalTime;
+    lastTime = p.time;
   }
 
   onProgress?.({ percent: 94, stage: 'Валидация и оптимизация паттернов...' });

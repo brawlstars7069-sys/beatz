@@ -20,18 +20,20 @@ export const DEFAULT_KEYBINDS: [string, string, string, string] = [
   'KeyM',
 ];
 
-export const DIFFICULTY_ORDER: Difficulty[] = ['easy', 'normal', 'hard'];
+export const DIFFICULTY_ORDER: Difficulty[] = ['easy', 'normal', 'hard', 'true_muzic'];
 
 export const DIFFICULTY_LABELS: Record<Difficulty, string> = {
   easy: 'Лёгкий',
   normal: 'Средний',
   hard: 'Сложный',
+  true_muzic: 'true muzic',
 };
 
 export const DIFFICULTY_COLORS: Record<Difficulty, string> = {
   easy: '#39ff88',
   normal: '#ffe14d',
   hard: '#ff2bd6',
+  true_muzic: '#ff3355',
 };
 
 export const LANE_COLORS: [string, string, string, string] = [
@@ -62,6 +64,7 @@ export const APPROACH_TIME_SEC: Record<Difficulty, number> = {
   easy: 1.75,
   normal: 1.45,
   hard: 1.18,
+  true_muzic: 0.96,
 };
 
 /** Scoring constants. */

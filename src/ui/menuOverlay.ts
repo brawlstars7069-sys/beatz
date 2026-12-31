@@ -145,6 +145,7 @@ export class MenuOverlay {
 
   public setDifficulty(difficulty: Difficulty): void {
     this.diffBtn.textContent = DIFFICULTY_LABELS[difficulty];
+    this.diffBtn.dataset.diff = difficulty;
     this.diffBtn.style.setProperty('--diff-accent', DIFFICULTY_COLORS[difficulty]);
   }
 
