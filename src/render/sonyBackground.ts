@@ -37,8 +37,8 @@ interface BokehParticle {
   hueBias: number; // 0 = icy blue, 1 = cyan/white, 2 = warm tint on overdrive
 }
 
-const EQ_BANDS = 15;
-const EQ_SLOTS = 28;
+const EQ_HALF_BANDS = 23;
+const EQ_SLOTS = 16;
 
 function lerpVal(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -85,10 +85,10 @@ export class SonyReactiveBackground {
   private smoothBuildup = 0;
   private smoothBrightness = 0.5;
 
-  // 15-band segmented LED horizon equalizer with per-segment phosphor afterglow trails
-  private eqLevels = new Float32Array(EQ_BANDS);
-  private eqBandRef = new Float32Array(EQ_BANDS).fill(0.55);
-  private eqSegGlow = new Float32Array(EQ_BANDS * EQ_SLOTS);
+  // Center-symmetrical edge-to-edge pixelated LED horizon equalizer with phosphor afterglow trails
+  private eqLevels = new Float32Array(EQ_HALF_BANDS);
+  private eqBandRef = new Float32Array(EQ_HALF_BANDS).fill(0.55);
+  private eqSegGlow = new Float32Array(EQ_HALF_BANDS * EQ_SLOTS);
 
   constructor() {
     for (let i = 0; i < 54; i++) {
@@ -267,7 +267,7 @@ export class SonyReactiveBackground {
       }
     }
 
-    // 15-band logarithmic horizon equalizer with adaptive per-band reference & phosphor afterglow
+    // 23-band logarithmic radial horizon equalizer (mirrored symmetrically from center outward)
     const decayRate = reducedEffects
       ? 6.5
       : Math.max(2.4, 4.0 + this.smoothOverdrive * 1.4 - this.smoothBreakdown * 1.2);
@@ -281,10 +281,10 @@ export class SonyReactiveBackground {
     const specLen = spec.length;
     if (specLen > 2) {
       const maxBinCap = Math.min(specLen - 1, 115);
-      for (let i = 0; i < EQ_BANDS; i++) {
-        const colNorm = i / Math.max(1, EQ_BANDS - 1);
-        const f0 = Math.pow(i / EQ_BANDS, 1.48);
-        const f1 = Math.pow((i + 1) / EQ_BANDS, 1.48);
+      for (let i = 0; i < EQ_HALF_BANDS; i++) {
+        const bandNorm = i / Math.max(1, EQ_HALF_BANDS - 1);
+        const f0 = Math.pow(i / EQ_HALF_BANDS, 1.48);
+        const f1 = Math.pow((i + 1) / EQ_HALF_BANDS, 1.48);
         const b0 = Math.max(1, Math.min(maxBinCap, Math.floor(1 + f0 * (maxBinCap - 1))));
         const b1 = Math.max(b0, Math.min(maxBinCap, Math.floor(1 + f1 * (maxBinCap - 1))));
 
@@ -299,10 +299,10 @@ export class SonyReactiveBackground {
         }
         const avgVal = cnt > 0 ? sum / cnt : 0;
         let raw = (0.65 * maxVal + 0.35 * avgVal) / 255;
-        // Pink-noise high-frequency tilt so right-side treble columns stay lively
-        raw *= 0.90 + 0.72 * Math.pow(colNorm, 0.9);
+        // Pink-noise high-frequency tilt so outer wing columns stay energetic
+        raw *= 0.88 + 0.85 * Math.pow(bandNorm, 0.85);
 
-        // Slow adaptive per-band reference peak (keeps mid/high bands balanced without faking silence)
+        // Slow adaptive per-band reference peak (keeps mid/high wings lively without faking silence)
         const ref = this.eqBandRef[i];
         if (raw > ref) {
           this.eqBandRef[i] = ref + (raw - ref) * Math.min(1, dt * 4.0);
@@ -314,7 +314,7 @@ export class SonyReactiveBackground {
           0,
           Math.min(1, raw / Math.max(0.38, this.eqBandRef[i] * 0.70 + 0.28)),
         );
-        const target = Math.pow(balanced, 1.12);
+        const target = Math.pow(balanced, 1.15);
         const prev = this.eqLevels[i];
         const rate = target > prev ? 26 : 11;
         const cur = prev + (target - prev) * Math.min(1, dt * rate);
@@ -622,18 +622,20 @@ export class SonyReactiveBackground {
     bu: number,
   ): void {
     const isNarrow = w < 640;
-    const colCount = isNarrow ? 11 : EQ_BANDS;
-    const padX = isNarrow ? 10 : 20;
-    const colGap = isNarrow ? 4 : 6;
-    const totalW = Math.max(120, w - padX * 2);
-    const colW = Math.max(6, Math.floor((totalW - colGap * (colCount - 1)) / colCount));
-    const gridW = colCount * colW + (colCount - 1) * colGap;
-    const startX = Math.floor((w - gridW) * 0.5);
+    const colCount = isNarrow ? 25 : 45;
+    const padX = 2;
+    const colGap = isNarrow ? 2 : 3;
+    const stepX = (w - padX * 2 + colGap) / colCount;
+    const colW = Math.max(3, Math.round(stepX - colGap));
+    const center = (colCount - 1) * 0.5;
 
-    const baseY = Math.floor(horizonY - 2);
-    const segPitch = Math.max(4, Math.min(7, (horizonY - 16) / EQ_SLOTS));
-    const segH = Math.max(2.5, segPitch - 2);
-    const bevelPx = segH >= 3.5 ? 1 : 0;
+    const baseY = Math.floor(horizonY - 4);
+    const availH = Math.max(96, baseY - 10);
+    const segPitch = Math.max(7, Math.min(12, Math.floor(availH / EQ_SLOTS)));
+    const segGap = segPitch >= 9 ? 3 : 2;
+    const segH = Math.max(5, segPitch - segGap);
+    const hlH = segH >= 6 ? 2 : 1;
+    const hlInset = colW >= 8 ? 2 : 1;
 
     // Color stops (normal sapphire/cerulean -> cyan -> icy white) adapted to BeatZ sections
     const normalLow: [number, number, number] = [14, 62, 114];
@@ -652,18 +654,17 @@ export class SonyReactiveBackground {
     ctx.save();
 
     for (let i = 0; i < colCount; i++) {
-      // Sample evenly across the 15 internal frequency bands (exact 1:1 on desktop)
-      const bandIdx = Math.min(
-        EQ_BANDS - 1,
-        colCount === EQ_BANDS ? i : Math.round((i / Math.max(1, colCount - 1)) * (EQ_BANDS - 1)),
-      );
+      // Symmetrical center-outward mapping: bass in center, mids/highs cascade to both edges
+      const distNorm = Math.abs(i - center) / Math.max(1, center);
+      const bandIdx = Math.min(EQ_HALF_BANDS - 1, Math.round(distNorm * (EQ_HALF_BANDS - 1)));
       const level = this.eqLevels[bandIdx];
       const activeSlots = Math.round(level * EQ_SLOTS);
       const rowOff = bandIdx * EQ_SLOTS;
-      const bx = startX + i * (colW + colGap);
+      const bx = Math.round(padX + i * stepX);
+      const isAltOdCol = bandIdx % 2 === 1;
 
       for (let s = 0; s < EQ_SLOTS; s++) {
-        const sy = baseY - (s + 1) * segPitch + (segPitch - segH);
+        const sy = Math.floor(baseY - (s + 1) * segPitch + segGap);
         const hFrac = s / (EQ_SLOTS - 1);
         const isLit = s < activeSlots;
 
@@ -679,8 +680,8 @@ export class SonyReactiveBackground {
 
         // 4-stop vertical phosphor gradient from deep sapphire base to incandescent cyan-white peak
         const cLow = lerpRgb(normalLow, odLow, od);
-        const cMid = lerpRgb(normalMid, i % 2 === 0 ? [68, 170, 255] : odMid, od);
-        const cHigh = lerpRgb(normalHigh, i % 2 === 0 ? [96, 238, 255] : odHigh, od);
+        const cMid = lerpRgb(normalMid, isAltOdCol ? odMid : [68, 170, 255], od);
+        const cHigh = lerpRgb(normalHigh, isAltOdCol ? odHigh : [96, 238, 255], od);
         const cPeak = lerpRgb(normalPeak, odPeak, od);
 
         let segCol: [number, number, number];
@@ -692,34 +693,69 @@ export class SonyReactiveBackground {
           segCol = lerpRgb(cHigh, cPeak, (hFrac - 0.80) / 0.20);
         }
 
-        // Buildup warmth rim tint on upper slats
+        // Buildup warmth rim tint on upper bricks
         if (bu > 0.08 && hFrac > 0.65) {
           const buMix = bu * ((hFrac - 0.65) / 0.35) * 0.55;
           segCol = lerpRgb(segCol, [255, 198, 72], buMix);
         }
 
-        const segAlpha = (0.58 + hFrac * 0.36) * alphaScale;
+        const segAlpha = (0.62 + hFrac * 0.34) * alphaScale;
         ctx.fillStyle = rgba(segCol, segAlpha);
         ctx.fillRect(bx, sy, colW, segH);
 
-        // 3D glossy beveled LED shading: crisp dark bottom edge + bright top specular sheen
-        if (bevelPx > 0) {
-          ctx.fillStyle = `rgba(2, 8, 18, ${(0.38 * alphaScale).toFixed(3)})`;
-          ctx.fillRect(bx, sy + segH - 1, colW, 1);
-          ctx.fillStyle = `rgba(255, 255, 255, ${((0.22 + hFrac * 0.28) * alphaScale).toFixed(3)})`;
-          ctx.fillRect(bx, sy, colW, 1);
-        }
+        // Chunky 8-bit pixel brick shading: inner top highlight + glint + dark bottom rim
+        const hlW = Math.max(1, colW - hlInset * 2);
+        ctx.fillStyle = `rgba(255, 255, 255, ${((0.20 + hFrac * 0.26) * alphaScale).toFixed(3)})`;
+        ctx.fillRect(bx + hlInset, sy, hlW, hlH);
+
+        const glintW = Math.min(2, colW);
+        ctx.fillStyle = `rgba(255, 255, 255, ${((0.36 + hFrac * 0.30) * alphaScale).toFixed(3)})`;
+        ctx.fillRect(bx, sy, glintW, 1);
+
+        ctx.fillStyle = `rgba(2, 8, 18, ${(0.44 * alphaScale).toFixed(3)})`;
+        ctx.fillRect(bx, sy + segH - 1, colW, 1);
       }
 
-      // Subtle 3-slat mirrored horizon reflection grounding the equalizer
-      const reflAlphas = [0.10, 0.06, 0.025];
-      const reflCount = Math.min(3, activeSlots);
+      // Faint 2-brick mirrored horizon reflection softly below the divider bar
+      const reflAlphas = [0.08, 0.035];
+      const reflCount = Math.min(2, activeSlots);
       const reflCol = lerpRgb(normalLow, odMid, od * 0.45);
       for (let s = 0; s < reflCount; s++) {
-        const sy = Math.floor(horizonY + 2 + s * segPitch);
+        const sy = Math.floor(horizonY + 4 + s * segPitch);
         ctx.fillStyle = rgba(reflCol, reflAlphas[s] * alphaScale);
-        ctx.fillRect(bx, sy, colW, Math.max(2, segH - 0.5));
+        ctx.fillRect(bx, sy, colW, Math.max(3, segH - 1));
       }
+    }
+
+    // Full-width neon horizon divider bar anchoring the equalizer base to the top of the road
+    const barY = Math.floor(horizonY);
+    const barCol: [number, number, number] = lerpRgb(
+      lerpRgb([48, 224, 255], [255, 186, 62], bu * 0.8),
+      [255, 58, 214],
+      od * 0.9,
+    );
+    const barFinal: [number, number, number] = lerpRgb(barCol, [95, 152, 220], bd * 0.55);
+
+    // Dark solid pixel shelf
+    ctx.fillStyle = 'rgba(4, 8, 22, 0.94)';
+    ctx.fillRect(0, barY - 4, w, 6);
+
+    // Soft horizontal neon glow band
+    ctx.fillStyle = rgba(barFinal, (0.24 + od * 0.14 + bu * 0.10) * (1 - bd * 0.35));
+    ctx.fillRect(0, barY - 5, w, 10);
+
+    // Crisp 2px pixel-snapped bright neon core line
+    ctx.fillStyle = rgba(barFinal, 0.92 - bd * 0.25);
+    ctx.fillRect(0, barY - 2, w, 2);
+
+    // 1px white-hot specular center highlight strip
+    ctx.fillStyle = `rgba(230, 252, 255, ${(0.85 - bd * 0.35).toFixed(3)})`;
+    ctx.fillRect(0, barY - 2, w, 1);
+
+    // Subtle retro arcade pixel dashed tick notches along the dark lower lip
+    ctx.fillStyle = rgba(barFinal, 0.36 - bd * 0.15);
+    for (let tx = 4; tx < w; tx += 16) {
+      ctx.fillRect(tx, barY + 1, 4, 1);
     }
 
     ctx.restore();

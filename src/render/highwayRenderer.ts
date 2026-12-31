@@ -194,11 +194,8 @@ export class HighwayRenderer {
     const dynActive = Boolean(dyn?.active);
     const secKind = dynActive ? dyn!.sectionKind : 'groove';
 
-    // Subtle horizon breathing on drop impact — NEVER moves hitLineY or hitHalfWidth!
-    const geom: RoadGeometry =
-      dynActive && this.dropPulse > 0.005
-        ? { ...baseGeom, horizonY: baseGeom.horizonY - this.dropPulse * 7 }
-        : baseGeom;
+    // Road top stays flush against the full-width horizon divider bar (never detaches on drops)
+    const geom = baseGeom;
 
     // 1. Road deck surface (semi-transparent dark glass over reactive background)
     const topSpan = getRoadSpanAt(geom, 0);
