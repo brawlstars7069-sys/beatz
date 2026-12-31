@@ -22,6 +22,7 @@ export class MenuOverlay {
   private statusEl: HTMLElement;
   private errorBox: HTMLElement;
   private errorText: HTMLElement;
+  private errProxyBtn: HTMLButtonElement;
   private soonToast: HTMLElement;
   private soonTimer: number | null = null;
 
@@ -41,7 +42,7 @@ export class MenuOverlay {
             <input
               type="url"
               class="pixel-input url-input"
-              placeholder="Вставьте прямую ссылку на трек (.mp3 / .ogg / .wav)..."
+              placeholder="Ссылка на трек (YouTube с прокси или .mp3/.ogg/.wav)..."
               autocomplete="off"
               spellcheck="false"
               aria-label="Ссылка на трек"
@@ -80,6 +81,7 @@ export class MenuOverlay {
         <div class="error-card hidden" role="alert">
           <div class="error-card-text"></div>
           <div class="error-card-actions">
+            <button type="button" class="pixel-btn chip-btn err-proxy-btn hidden">Настройки прокси</button>
             <button type="button" class="pixel-btn chip-btn err-demo-btn">Включить демо-трек</button>
             <button type="button" class="pixel-btn chip-btn err-file-btn">Выбрать MP3/OGG/WAV</button>
           </div>
@@ -100,6 +102,7 @@ export class MenuOverlay {
     this.statusEl = this.el.querySelector('.track-status')!;
     this.errorBox = this.el.querySelector('.error-card')!;
     this.errorText = this.el.querySelector('.error-card-text')!;
+    this.errProxyBtn = this.el.querySelector('.err-proxy-btn')!;
     this.soonToast = this.el.querySelector('.soon-toast')!;
 
     const settingsBtn = this.el.querySelector('.settings-btn')!;
@@ -127,6 +130,7 @@ export class MenuOverlay {
     });
 
     this.demoBtn.addEventListener('click', () => callbacks.onDemoSelect());
+    this.errProxyBtn.addEventListener('click', () => callbacks.onOpenSettings());
     errDemoBtn.addEventListener('click', () => callbacks.onDemoSelect());
     errFileBtn.addEventListener('click', () => this.fileInput.click());
 
@@ -172,8 +176,9 @@ export class MenuOverlay {
     }
   }
 
-  public showError(message: string): void {
+  public showError(message: string, showProxyButton = false): void {
     this.errorText.textContent = message;
+    this.errProxyBtn.classList.toggle('hidden', !showProxyButton);
     this.errorBox.classList.remove('hidden');
   }
 

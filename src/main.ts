@@ -1,6 +1,6 @@
 import './styles.css';
 import { AudioEngine } from './audio/audioEngine';
-import { loadAudioFromFile, loadAudioFromUrl, type LoadedAudio } from './audio/audioLoader';
+import { AudioLoadError, loadAudioFromFile, loadAudioFromUrl, type LoadedAudio } from './audio/audioLoader';
 import { generateDemoTrack } from './audio/demoTrack';
 import { DIFFICULTY_ORDER, LANE_COLORS } from './config/constants';
 import { HitJudge } from './gameplay/hitJudge';
@@ -170,13 +170,16 @@ class BeatZApp {
 
     try {
       const ctx = this.audioEngine.ensureContext();
-      const loaded = await loadAudioFromUrl(url, ctx);
+      const loaded = await loadAudioFromUrl(url, ctx, { proxyUrl: this.settings.proxyUrl });
       this.loadedAudio = loaded;
       this.menuOverlay.setAudioReady(loaded.info);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Не удалось загрузить аудио по ссылке.';
+      const showProxyBtn =
+        err instanceof AudioLoadError &&
+        (err.reason === 'proxy-required' || err.reason === 'cors' || err.reason === 'proxy-error');
       this.menuOverlay.setAudioReady(null);
-      this.menuOverlay.showError(msg);
+      this.menuOverlay.showError(msg, showProxyBtn);
     } finally {
       this.menuOverlay.setBusy(false);
     }

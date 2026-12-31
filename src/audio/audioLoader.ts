@@ -5,28 +5,57 @@ export interface LoadedAudio {
   info: AudioSourceInfo;
 }
 
-const STREAMING_DOMAINS: Array<{ match: string; name: string }> = [
+export interface LoadUrlOptions {
+  proxyUrl?: string;
+}
+
+export interface ProxyHealthResult {
+  ok: boolean;
+  ytdlpAvailable: boolean;
+  version?: string;
+  label?: string;
+  error?: string;
+}
+
+/** Platforms that work via the local/self-hosted yt-dlp audio proxy. */
+const PROXY_EXTRACTABLE_DOMAINS: Array<{ match: string; name: string }> = [
+  { match: 'youtube.com', name: 'YouTube' },
+  { match: 'youtu.be', name: 'YouTube' },
+  { match: 'music.youtube.com', name: 'YouTube Music' },
+  { match: 'soundcloud.com', name: 'SoundCloud' },
+  { match: 'bandcamp.com', name: 'Bandcamp' },
+  { match: 'vimeo.com', name: 'Vimeo' },
+  { match: 'dailymotion.com', name: 'Dailymotion' },
+];
+
+/** Platforms protected by strict DRM where extraction fails even via proxy. */
+const DRM_LOCKED_DOMAINS: Array<{ match: string; name: string }> = [
   { match: 'open.spotify.com', name: 'Spotify' },
   { match: 'spotify.com', name: 'Spotify' },
   { match: 'music.yandex.', name: 'Яндекс Музыка' },
   { match: 'vk.com', name: 'VK / VK Музыка' },
   { match: 'vk.ru', name: 'VK / VK Музыка' },
-  { match: 'youtube.com', name: 'YouTube' },
-  { match: 'youtu.be', name: 'YouTube' },
-  { match: 'music.youtube.com', name: 'YouTube Music' },
   { match: 'music.apple.com', name: 'Apple Music' },
-  { match: 'soundcloud.com', name: 'SoundCloud' },
   { match: 'deezer.com', name: 'Deezer' },
   { match: 'tidal.com', name: 'Tidal' },
 ];
 
-export function detectStreamingPlatform(rawUrl: string): string | null {
+export type PlatformKind =
+  | { kind: 'proxy'; name: string }
+  | { kind: 'drm'; name: string }
+  | null;
+
+export function classifyPlatform(rawUrl: string): PlatformKind {
   try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    for (const entry of STREAMING_DOMAINS) {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    for (const entry of DRM_LOCKED_DOMAINS) {
       if (host === entry.match || host.endsWith('.' + entry.match) || host.includes(entry.match)) {
-        return entry.name;
+        return { kind: 'drm', name: entry.name };
+      }
+    }
+    for (const entry of PROXY_EXTRACTABLE_DOMAINS) {
+      if (host === entry.match || host.endsWith('.' + entry.match) || host.includes(entry.match)) {
+        return { kind: 'proxy', name: entry.name };
       }
     }
     return null;
@@ -35,17 +64,30 @@ export function detectStreamingPlatform(rawUrl: string): string | null {
   }
 }
 
-export class AudioLoadError extends Error {
-  public readonly reason: 'invalid-url' | 'streaming-drm' | 'cors' | 'not-audio' | 'decode' | 'http';
+export function detectStreamingPlatform(rawUrl: string): string | null {
+  return classifyPlatform(rawUrl)?.name ?? null;
+}
 
-  constructor(
-    message: string,
-    reason: AudioLoadError['reason'],
-  ) {
+export class AudioLoadError extends Error {
+  public readonly reason:
+    | 'invalid-url'
+    | 'streaming-drm'
+    | 'proxy-required'
+    | 'proxy-error'
+    | 'cors'
+    | 'not-audio'
+    | 'decode'
+    | 'http';
+
+  constructor(message: string, reason: AudioLoadError['reason']) {
     super(message);
     this.name = 'AudioLoadError';
     this.reason = reason;
   }
+}
+
+function normalizeProxyBase(raw?: string): string {
+  return (raw ?? '').trim().replace(/\/+$/, '');
 }
 
 function extractTitleFromUrl(url: string): string {
@@ -60,13 +102,130 @@ function extractTitleFromUrl(url: string): string {
   }
 }
 
+export async function checkProxyHealth(proxyUrl: string): Promise<ProxyHealthResult> {
+  const base = normalizeProxyBase(proxyUrl);
+  if (!base) {
+    return { ok: false, ytdlpAvailable: false, error: 'Укажите адрес прокси (например, http://127.0.0.1:8787).' };
+  }
+  try {
+    const res = await fetch(`${base}/health`, { method: 'GET' });
+    if (!res.ok) {
+      return { ok: false, ytdlpAvailable: false, error: `Прокси вернул HTTP ${res.status}.` };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      ytdlp?: { available?: boolean; version?: string; label?: string };
+    };
+    return {
+      ok: Boolean(data.ok),
+      ytdlpAvailable: Boolean(data.ytdlp?.available),
+      version: data.ytdlp?.version,
+      label: data.ytdlp?.label,
+    };
+  } catch {
+    return {
+      ok: false,
+      ytdlpAvailable: false,
+      error: `Нет связи с ${base}. Запустите «npm run proxy» или «npm run dev:yt».`,
+    };
+  }
+}
+
+async function decodeAndBuildLoaded(
+  data: ArrayBuffer,
+  audioCtx: AudioContext,
+  trackId: string,
+  title: string,
+  sourceType: 'url' | 'file',
+): Promise<LoadedAudio> {
+  if (data.byteLength < 64) {
+    throw new AudioLoadError(
+      'Файл слишком мал или пуст. Попробуйте другую ссылку, локальный MP3/OGG/WAV или демо-трек.',
+      'not-audio',
+    );
+  }
+
+  let buffer: AudioBuffer;
+  try {
+    buffer = await audioCtx.decodeAudioData(data.slice(0));
+  } catch {
+    throw new AudioLoadError(
+      'Браузер не смог декодировать аудио. Возможно, формат не поддерживается. Загрузите MP3/OGG/WAV или включите демо-трек.',
+      'decode',
+    );
+  }
+
+  if (buffer.duration < 4) {
+    throw new AudioLoadError(
+      'Трек слишком короткий (нужно минимум 4 секунды, так как первые 3 секунды — подготовка).',
+      'decode',
+    );
+  }
+
+  return {
+    buffer,
+    info: {
+      trackId,
+      title,
+      sourceType,
+      duration: buffer.duration,
+      sampleRate: buffer.sampleRate,
+    },
+  };
+}
+
+async function fetchViaProxy(
+  targetUrl: string,
+  proxyBase: string,
+  audioCtx: AudioContext,
+): Promise<LoadedAudio> {
+  const endpoint = `${proxyBase}/api/audio?url=${encodeURIComponent(targetUrl)}`;
+  let res: Response;
+  try {
+    res = await fetch(endpoint, { method: 'GET' });
+  } catch {
+    throw new AudioLoadError(
+      `Аудио-прокси недоступен по адресу ${proxyBase}. Запустите «npm run dev:yt» или «npm run proxy» локально, либо загрузите MP3/OGG/WAV.`,
+      'proxy-error',
+    );
+  }
+
+  if (!res.ok) {
+    let serverMsg = `Ошибка прокси HTTP ${res.status}.`;
+    try {
+      const json = (await res.json()) as { error?: string };
+      if (json.error) serverMsg = json.error;
+    } catch {
+      // Keep fallback message
+    }
+    throw new AudioLoadError(serverMsg, 'proxy-error');
+  }
+
+  const headerTitle = res.headers.get('x-track-title');
+  let title = extractTitleFromUrl(targetUrl);
+  if (headerTitle) {
+    try {
+      title = decodeURIComponent(headerTitle).trim() || title;
+    } catch {
+      title = headerTitle.trim() || title;
+    }
+  }
+
+  const data = await res.arrayBuffer();
+  return decodeAndBuildLoaded(data, audioCtx, `url:${targetUrl}`, title, 'url');
+}
+
 export async function loadAudioFromUrl(
   rawUrl: string,
   audioCtx: AudioContext,
+  options?: LoadUrlOptions,
 ): Promise<LoadedAudio> {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    throw new AudioLoadError('Вставьте прямую ссылку на аудиофайл (.mp3, .ogg или .wav).', 'invalid-url');
+    throw new AudioLoadError(
+      'Вставьте прямую ссылку на MP3/OGG/WAV или ссылку YouTube (с включённым прокси).',
+      'invalid-url',
+    );
   }
 
   let parsed: URL;
@@ -74,7 +233,7 @@ export async function loadAudioFromUrl(
     parsed = new URL(trimmed);
   } catch {
     throw new AudioLoadError(
-      'Некорректный формат ссылки. Укажите полный URL (например, https://example.com/track.mp3).',
+      'Некорректный формат ссылки. Укажите полный URL (например, https://youtube.com/... или https://example.com/track.mp3).',
       'invalid-url',
     );
   }
@@ -83,22 +242,39 @@ export async function loadAudioFromUrl(
     throw new AudioLoadError('Поддерживаются только ссылки http:// и https://.', 'invalid-url');
   }
 
-  const platform = detectStreamingPlatform(trimmed);
-  if (platform) {
+  const proxyBase = normalizeProxyBase(options?.proxyUrl);
+  const platform = classifyPlatform(trimmed);
+
+  if (platform?.kind === 'drm') {
     throw new AudioLoadError(
-      `${platform} защищает аудиопоток с помощью DRM/CORS и не отдаёт прямой файл в браузер. ` +
-        `Загрузите локальный файл MP3/OGG/WAV или включите встроенный демо-трек.`,
+      `${platform.name} защищает аудиопоток с помощью DRM и не отдаёт прямой файл даже через прокси. ` +
+        `Используйте ссылку YouTube (с локальным прокси), загрузите MP3/OGG/WAV или включите демо-трек.`,
       'streaming-drm',
     );
   }
 
+  if (platform?.kind === 'proxy') {
+    if (!proxyBase) {
+      throw new AudioLoadError(
+        `Для загрузки с ${platform.name} нужен аудио-прокси (браузер не может скачать поток напрямую из-за CORS). ` +
+          `Запустите «npm run proxy» или «npm run dev:yt» в папке проекта и укажите http://127.0.0.1:8787 в «Настройках», либо загрузите MP3/OGG/WAV.`,
+        'proxy-required',
+      );
+    }
+    return fetchViaProxy(trimmed, proxyBase, audioCtx);
+  }
+
+  // Direct URL: try CORS fetch first, and automatically retry through proxy if configured
   let response: Response;
   try {
     response = await fetch(trimmed, { mode: 'cors' });
   } catch {
+    if (proxyBase) {
+      return fetchViaProxy(trimmed, proxyBase, audioCtx);
+    }
     throw new AudioLoadError(
       'Не удалось загрузить аудио: сервер запретил доступ (CORS) или ссылка недоступна. ' +
-        'Загрузите файл MP3/OGG/WAV с устройства или используйте демо-трек.',
+        'Подключите аудио-прокси в «Настройках», загрузите файл MP3/OGG/WAV или используйте демо-трек.',
       'cors',
     );
   }
@@ -116,47 +292,17 @@ export async function loadAudioFromUrl(
     contentType.includes('application/json') ||
     contentType.includes('text/plain')
   ) {
+    if (proxyBase) {
+      return fetchViaProxy(trimmed, proxyBase, audioCtx);
+    }
     throw new AudioLoadError(
-      'Ссылка ведёт на веб-страницу, а не на прямой аудиофайл. Укажите прямую ссылку на MP3/OGG/WAV, загрузите файл или выберите демо-трек.',
+      'Ссылка ведёт на веб-страницу, а не на прямой аудиофайл. Подключите аудио-прокси в «Настройках», загрузите MP3/OGG/WAV или выберите демо-трек.',
       'not-audio',
     );
   }
 
   const data = await response.arrayBuffer();
-  if (data.byteLength < 64) {
-    throw new AudioLoadError(
-      'Файл слишком мал или пуст. Попробуйте другую ссылку, локальный MP3/OGG/WAV или демо-трек.',
-      'not-audio',
-    );
-  }
-
-  let buffer: AudioBuffer;
-  try {
-    buffer = await audioCtx.decodeAudioData(data.slice(0));
-  } catch {
-    throw new AudioLoadError(
-      'Браузер не смог декодировать аудио. Возможно, формат не поддерживается или ссылка защищена DRM. Загрузите MP3/OGG/WAV или включите демо-трек.',
-      'decode',
-    );
-  }
-
-  if (buffer.duration < 4) {
-    throw new AudioLoadError(
-      'Трек слишком короткий (нужно минимум 4 секунды, так как первые 3 секунды — подготовка).',
-      'decode',
-    );
-  }
-
-  return {
-    buffer,
-    info: {
-      trackId: `url:${trimmed}`,
-      title: extractTitleFromUrl(trimmed),
-      sourceType: 'url',
-      duration: buffer.duration,
-      sampleRate: buffer.sampleRate,
-    },
-  };
+  return decodeAndBuildLoaded(data, audioCtx, `url:${trimmed}`, extractTitleFromUrl(trimmed), 'url');
 }
 
 export async function loadAudioFromFile(
@@ -164,32 +310,13 @@ export async function loadAudioFromFile(
   audioCtx: AudioContext,
 ): Promise<LoadedAudio> {
   const data = await file.arrayBuffer();
-  let buffer: AudioBuffer;
-  try {
-    buffer = await audioCtx.decodeAudioData(data.slice(0));
-  } catch {
-    throw new AudioLoadError(
-      'Не удалось декодировать этот файл. Попробуйте другой MP3, OGG или WAV.',
-      'decode',
-    );
-  }
-
-  if (buffer.duration < 4) {
-    throw new AudioLoadError(
-      'Аудиофайл слишком короткий (нужно минимум 4 секунды).',
-      'decode',
-    );
-  }
-
-  const cleanName = file.name.replace(/\.(mp3|ogg|wav|m4a|flac|webm|aac)$/i, '').trim() || 'Локальный трек';
-  return {
-    buffer,
-    info: {
-      trackId: `file:${file.name}:${file.size}:${file.lastModified}`,
-      title: cleanName,
-      sourceType: 'file',
-      duration: buffer.duration,
-      sampleRate: buffer.sampleRate,
-    },
-  };
+  const cleanName =
+    file.name.replace(/\.(mp3|ogg|wav|m4a|flac|webm|aac)$/i, '').trim() || 'Локальный трек';
+  return decodeAndBuildLoaded(
+    data,
+    audioCtx,
+    `file:${file.name}:${file.size}:${file.lastModified}`,
+    cleanName,
+    'file',
+  );
 }

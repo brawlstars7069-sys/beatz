@@ -1,5 +1,6 @@
+import { checkProxyHealth } from '../audio/audioLoader';
 import { LANE_COLORS, LANE_COUNT } from '../config/constants';
-import { formatKeyLabel, getDefaultSettings } from '../storage/settingsStore';
+import { formatKeyLabel, getDefaultSettings, LOCAL_PROXY_URL } from '../storage/settingsStore';
 import type { Settings } from '../types/game';
 
 export interface SettingsCallbacks {
@@ -18,6 +19,9 @@ export class SettingsModal {
   private offsetSlider: HTMLInputElement;
   private offsetVal: HTMLElement;
   private reducedCheckbox: HTMLInputElement;
+  private proxyInput: HTMLInputElement;
+  private proxyStatus: HTMLElement;
+  private proxyCheckBtn: HTMLButtonElement;
 
   constructor(initial: Settings, callbacks: SettingsCallbacks) {
     this.settings = {
@@ -69,6 +73,24 @@ export class SettingsModal {
           <input id="beatz-offset" type="range" min="-200" max="200" step="5" class="pixel-slider offset-slider" />
         </div>
 
+        <div class="setting-group">
+          <label for="beatz-proxy" class="setting-label">Аудио-прокси (YouTube / SoundCloud)</label>
+          <input
+            id="beatz-proxy"
+            type="url"
+            class="pixel-input proxy-input"
+            placeholder="${LOCAL_PROXY_URL}"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div class="proxy-actions">
+            <button type="button" class="pixel-btn chip-btn proxy-local-btn">Локальный</button>
+            <button type="button" class="pixel-btn chip-btn proxy-check-btn">Проверить</button>
+          </div>
+          <div class="proxy-status hidden" aria-live="polite"></div>
+          <div class="kb-hint">Запуск на ПК: <code>npm run setup:yt</code> → <code>npm run proxy</code> (или <code>npm run dev:yt</code>).</div>
+        </div>
+
         <label class="setting-toggle">
           <input type="checkbox" class="reduced-checkbox" />
           <span>Снизить тряску, вспышки и glitch</span>
@@ -87,6 +109,9 @@ export class SettingsModal {
     this.offsetSlider = this.el.querySelector('.offset-slider')!;
     this.offsetVal = this.el.querySelector('.offset-val')!;
     this.reducedCheckbox = this.el.querySelector('.reduced-checkbox')!;
+    this.proxyInput = this.el.querySelector('.proxy-input')!;
+    this.proxyStatus = this.el.querySelector('.proxy-status')!;
+    this.proxyCheckBtn = this.el.querySelector('.proxy-check-btn')!;
 
     this.keyBtns.forEach((btn, idx) => {
       btn.addEventListener('click', () => this.beginCapture(idx));
@@ -109,9 +134,27 @@ export class SettingsModal {
       this.callbacks.onChange(this.cloneSettings());
     });
 
+    this.proxyInput.addEventListener('input', () => {
+      this.settings.proxyUrl = this.proxyInput.value.trim().replace(/\/+$/, '');
+      this.proxyStatus.classList.add('hidden');
+      this.callbacks.onChange(this.cloneSettings());
+    });
+
+    this.el.querySelector('.proxy-local-btn')!.addEventListener('click', () => {
+      this.settings.proxyUrl = LOCAL_PROXY_URL;
+      this.syncUi();
+      this.callbacks.onChange(this.cloneSettings());
+      void this.runProxyCheck();
+    });
+
+    this.proxyCheckBtn.addEventListener('click', () => {
+      void this.runProxyCheck();
+    });
+
     this.el.querySelector('.reset-btn')!.addEventListener('click', () => {
       this.cancelCapture();
       this.settings = getDefaultSettings();
+      this.proxyStatus.classList.add('hidden');
       this.syncUi();
       this.callbacks.onChange(this.cloneSettings());
     });
@@ -129,6 +172,26 @@ export class SettingsModal {
     });
 
     this.syncUi();
+  }
+
+  private async runProxyCheck(): Promise<void> {
+    this.proxyCheckBtn.disabled = true;
+    this.proxyStatus.classList.remove('hidden', 'is-ok', 'is-err');
+    this.proxyStatus.textContent = 'Проверка подключения...';
+
+    const res = await checkProxyHealth(this.settings.proxyUrl);
+    this.proxyCheckBtn.disabled = false;
+
+    if (res.ok && res.ytdlpAvailable) {
+      this.proxyStatus.classList.add('is-ok');
+      this.proxyStatus.textContent = `✓ Прокси онлайн (yt-dlp v${res.version ?? '?'})`;
+    } else if (res.ok) {
+      this.proxyStatus.classList.add('is-err');
+      this.proxyStatus.textContent = 'Прокси работает, но yt-dlp не найден — запустите npm run setup:yt.';
+    } else {
+      this.proxyStatus.classList.add('is-err');
+      this.proxyStatus.textContent = res.error ?? 'Прокси недоступен.';
+    }
   }
 
   private cloneSettings(): Settings {
@@ -154,6 +217,9 @@ export class SettingsModal {
     this.offsetSlider.value = String(this.settings.audioOffsetMs);
     this.offsetVal.textContent = `${this.settings.audioOffsetMs > 0 ? '+' : ''}${this.settings.audioOffsetMs} мс`;
     this.reducedCheckbox.checked = this.settings.reducedEffects;
+    if (document.activeElement !== this.proxyInput) {
+      this.proxyInput.value = this.settings.proxyUrl;
+    }
   }
 
   private beginCapture(lane: number): void {
@@ -183,7 +249,6 @@ export class SettingsModal {
     const prevKey = this.settings.keybinds[lane];
     const existingIdx = this.settings.keybinds.indexOf(e.code);
     if (existingIdx !== -1 && existingIdx !== lane) {
-      // Swap cleanly so no duplicate binds occur
       this.settings.keybinds[existingIdx] = prevKey;
     }
     if (lane >= 0 && lane < LANE_COUNT) {
@@ -199,6 +264,7 @@ export class SettingsModal {
       keybinds: [...current.keybinds] as [string, string, string, string],
     };
     this.cancelCapture();
+    this.proxyStatus.classList.add('hidden');
     this.el.classList.remove('hidden');
   }
 

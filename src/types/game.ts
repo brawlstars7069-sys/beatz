@@ -35,6 +35,8 @@ export interface Settings {
   volume: number; // 0..1
   audioOffsetMs: number; // -200..+200
   reducedEffects: boolean;
+  /** Optional audio proxy server URL (e.g. http://127.0.0.1:8787) for YouTube/SoundCloud/CORS. */
+  proxyUrl: string;
 }
 
 export interface AudioSourceInfo {

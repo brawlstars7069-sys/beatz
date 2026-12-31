@@ -2,6 +2,21 @@ import { DEFAULT_KEYBINDS, LANE_COUNT } from '../config/constants';
 import type { Settings } from '../types/game';
 
 const STORAGE_KEY = 'beatz_settings_v1';
+export const LOCAL_PROXY_URL = 'http://127.0.0.1:8787';
+
+function getDefaultProxyUrl(): string {
+  try {
+    if (typeof window !== 'undefined' && window.location) {
+      const h = window.location.hostname;
+      if (h === 'localhost' || h === '127.0.0.1') {
+        return LOCAL_PROXY_URL;
+      }
+    }
+  } catch {
+    // Ignore outside browser environments
+  }
+  return '';
+}
 
 export function getDefaultSettings(): Settings {
   return {
@@ -9,6 +24,7 @@ export function getDefaultSettings(): Settings {
     volume: 0.75,
     audioOffsetMs: 0,
     reducedEffects: false,
+    proxyUrl: getDefaultProxyUrl(),
   };
 }
 
@@ -47,11 +63,17 @@ export function loadSettings(): Settings {
         ? parsed.reducedEffects
         : defaults.reducedEffects;
 
+    const proxyUrl =
+      typeof parsed.proxyUrl === 'string'
+        ? parsed.proxyUrl.trim().replace(/\/+$/, '')
+        : defaults.proxyUrl;
+
     return {
       keybinds: finalKeybinds,
       volume,
       audioOffsetMs,
       reducedEffects,
+      proxyUrl,
     };
   } catch {
     return defaults;
