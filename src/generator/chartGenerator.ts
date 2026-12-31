@@ -39,8 +39,8 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
     minProminence: 0.11,
     maxBarNotes: 5,
     allowHold: true,
-    minHoldSec: 0.42,
-    maxHoldSec: 1.4,
+    minHoldSec: 0.36,
+    maxHoldSec: 1.5,
     allowCombo: false,
     comboMaxIoiSec: 0,
     comboMaxCps: 0,
@@ -56,8 +56,8 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
     minProminence: 0.07,
     maxBarNotes: 12,
     allowHold: true,
-    minHoldSec: 0.38,
-    maxHoldSec: 1.8,
+    minHoldSec: 0.34,
+    maxHoldSec: 1.85,
     allowCombo: true,
     comboMaxIoiSec: 0.135, // > ~7.4 hits/s same sound
     comboMaxCps: 5.5,
@@ -73,7 +73,7 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
     minProminence: 0.052,
     maxBarNotes: 20,
     allowHold: true,
-    minHoldSec: 0.36,
+    minHoldSec: 0.32,
     maxHoldSec: 2.2,
     allowCombo: true,
     comboMaxIoiSec: 0.090, // > ~11.1 hits/s same sound
@@ -90,7 +90,7 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
     minProminence: 0.075,
     maxBarNotes: Infinity, // Controlled via BPM-independent 2s sliding-window NPS budget
     allowHold: true,
-    minHoldSec: 0.40,
+    minHoldSec: 0.34,
     maxHoldSec: 2.0,
     allowCombo: true,
     comboMaxIoiSec: 0.105, // Only true fast same-sound rolls (> ~9.5 hits/s)
@@ -107,7 +107,7 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
     minProminence: 0.058,
     maxBarNotes: Infinity, // Controlled via BPM-independent 2s sliding-window NPS budget
     allowHold: true,
-    minHoldSec: 0.34,
+    minHoldSec: 0.30,
     maxHoldSec: 2.2,
     allowCombo: true,
     comboMaxIoiSec: 0.082, // Only true fast same-sound rolls (> ~12.2 hits/s)
@@ -404,6 +404,49 @@ function detectSameSoundComboRuns(
     const rawSpan = lastPeak.rawTime - startPeak.rawTime;
 
     if (runIndices.length >= 4 && rawSpan >= 0.28) {
+      // Guard: reject continuous tonal/vibrato sustained notes so they become HOLD tiles, not COMBO!
+      // Use median per-interval valley ratio (immune to a single release-tail frame dropping to 0).
+      let flatSum = 0;
+      let flatCnt = 0;
+      const interiorLo = Math.min(lastPeak.frame, startPeak.frame + 1);
+      const interiorHi = Math.max(interiorLo, lastPeak.frame - 1);
+      for (let f = interiorLo; f <= interiorHi; f++) {
+        flatSum += features.flatness[f];
+        flatCnt++;
+      }
+
+      const pairValleys: number[] = [];
+      for (let k = 1; k < runIndices.length; k++) {
+        const fA = rawPeaks[runIndices[k - 1]].frame;
+        const fB = rawPeaks[runIndices[k]].frame;
+        const peakRef = Math.max(
+          features.sustainEnergy[fA],
+          features.bassSustain[fA],
+          features.melodySustain[fA],
+        );
+        let minS = Infinity;
+        for (let f = fA; f <= fB; f++) {
+          const s = Math.max(
+            features.sustainEnergy[f],
+            features.bassSustain[f],
+            features.melodySustain[f],
+          );
+          if (s < minS) minS = s;
+        }
+        if (peakRef > 1e-4) {
+          pairValleys.push(minS / peakRef);
+        }
+      }
+
+      const avgFlatness = flatCnt > 0 ? flatSum / flatCnt : 1;
+      const medValleyRatio = pairValleys.length > 0 ? computeMedian(pairValleys) : 0;
+
+      if (avgFlatness < 0.36 && medValleyRatio > 0.74) {
+        // Sustained tonal note with vibrato/wobble -> let hold detection handle it!
+        ptr++;
+        continue;
+      }
+
       const duration = Math.max(0.5, Math.min(1.6, rawSpan + 0.06));
       const maxPlayableTaps = Math.max(3, Math.floor(duration * profile.comboMaxCps));
       const taps = Math.max(3, Math.min(maxPlayableTaps, runIndices.length));
@@ -604,6 +647,44 @@ export function generateChartFromMono(
   let skipUntilTime = 0;
   let lastMultiTime = -999;
   let lastHoldTime = -999;
+  let lastHoldEnd = -999;
+  let lastHoldLane = -1;
+  let holdChainCount = 0;
+  let lastDoubleHoldTime = -999;
+  let lastHoldWithTapsTime = -999;
+
+  const combinedSustainAt = (f: number): number =>
+    Math.max(features.sustainEnergy[f], features.bassSustain[f], features.melodySustain[f]);
+
+  const measureHoldSpan = (
+    env: Float32Array,
+    startFrame: number,
+    maxHoldSec: number,
+    threshRatio = 0.56,
+  ): number => {
+    const peakS = env[startFrame];
+    if (peakS < 0.18) return 0;
+    const maxFrames = Math.round(maxHoldSec / features.hopSec);
+    const thresh = peakS * threshRatio;
+    let endFrame = startFrame;
+    for (let f = startFrame + 1; f < Math.min(features.frameCount - 1, startFrame + maxFrames); f++) {
+      if (env[f] >= thresh) endFrame = f;
+      else break;
+    }
+    return (endFrame - startFrame) * features.hopSec;
+  };
+
+  const handOfLane = (l: number): 'L' | 'R' => (l < 2 ? 'L' : 'R');
+
+  const pickLaneInHand = (hand: 'L' | 'R', centroid: number, avoidLane = -1): number => {
+    const pool = hand === 'L' ? [0, 1] : [2, 3];
+    const preferred =
+      hand === 'L'
+        ? centroid < 0.35 ? 0 : 1
+        : centroid > 0.65 ? 3 : 2;
+    if (preferred !== avoidLane) return preferred;
+    return pool.find((l) => l !== avoidLane) ?? pool[0];
+  };
 
   const chooseNextLane = (frame: number, centroid: number, ioi: number): number => {
     const delta = centroid - prevCentroid;
@@ -639,14 +720,25 @@ export function generateChartFromMono(
       return pick;
     }
 
-    // Melody-contour mapping: rising pitch shifts rightward, falling shifts leftward
+    // Melodic contour mapping (smoother flow in BeatZ / BeatZ+ to avoid jarring 0->3->0 zigzags)
     let target = prevLane;
-    if (delta > 0.20) target += 2;
-    else if (delta > 0.06) target += 1;
-    else if (delta < -0.20) target -= 2;
-    else if (delta < -0.06) target -= 1;
-    else if (rng() < 0.45) {
-      target += rng() < 0.5 ? 1 : -1;
+    if (isCalibrated) {
+      if (delta > 0.22) target += 2;
+      else if (delta > 0.07) target += 1;
+      else if (delta < -0.22) target -= 2;
+      else if (delta < -0.07) target -= 1;
+      else if (ioi < 0.55) {
+        // Gentle adjacent step on flat melody
+        target += prevLane === 0 ? 1 : prevLane === LANE_COUNT - 1 ? -1 : rng() < 0.5 ? 1 : -1;
+      }
+    } else {
+      if (delta > 0.20) target += 2;
+      else if (delta > 0.06) target += 1;
+      else if (delta < -0.20) target -= 2;
+      else if (delta < -0.06) target -= 1;
+      else if (rng() < 0.45) {
+        target += rng() < 0.5 ? 1 : -1;
+      }
     }
 
     target = Math.max(0, Math.min(LANE_COUNT - 1, target));
@@ -678,6 +770,7 @@ export function generateChartFromMono(
         taps: c.taps,
       });
       lastTime = c.startTime;
+      holdChainCount = 0;
       skipUntilTime = c.startTime + c.duration + 0.14;
       continue;
     }
@@ -685,11 +778,106 @@ export function generateChartFromMono(
     const p = item.peak;
     const nextItemTime = stream[i + 1]?.time ?? duration - 0.3;
     const gapToNext = nextItemTime - p.time;
-
-    // MULTI chord tile (heavy cross-band downbeats / chorus impacts)
     const crossBandScore =
       Math.min(1, p.kick) * 0.45 + Math.min(1, p.mid) * 0.35 + Math.min(1, p.lead) * 0.2;
     const prevGap = lastTime >= 0 ? p.time - lastTime : 1.0;
+
+    // Reset alternating hold chain if too much time has elapsed since previous hold ended
+    if (p.time - lastHoldEnd > 0.35) {
+      holdChainCount = 0;
+    }
+
+    // --- PATTERN 2: Synchronized DOUBLE HOLD (both hands hold dual-band sustained chord) ---
+    if (
+      profile.allowHold &&
+      difficulty !== 'easy' &&
+      p.time - lastDoubleHoldTime >= 4.2 &&
+      p.flatness < 0.50 &&
+      features.bassSustain[p.frame] >= 0.38 &&
+      features.melodySustain[p.frame] >= 0.38 &&
+      (p.isDownbeat || crossBandScore >= 0.54) &&
+      gapToNext >= profile.minHoldSec + 0.14
+    ) {
+      const maxWin = Math.min(1.8, profile.maxHoldSec, gapToNext - 0.12);
+      const dBass = measureHoldSpan(features.bassSustain, p.frame, maxWin, 0.56);
+      const dMel = measureHoldSpan(features.melodySustain, p.frame, maxWin, 0.56);
+      let commonDur = Math.min(dBass, dMel, maxWin);
+      if (commonDur >= Math.max(0.42, profile.minHoldSec)) {
+        const halfBeat = beatTrack.beatPeriod / 2;
+        const snapped = Math.round(commonDur / halfBeat) * halfBeat;
+        if (snapped >= 0.42 && snapped <= maxWin) commonDur = snapped;
+
+        // 1 left-hand lane + 1 right-hand lane with |laneL - laneR| >= 2
+        const laneL = rng() < 0.5 ? 0 : 1;
+        const validR = [2, 3].filter((r) => r - laneL >= 2);
+        const laneR = validR[Math.floor(rng() * validR.length)] ?? 3;
+
+        rawEvents.push(
+          { id: 0, time: p.time, lanes: [laneL], type: 'hold', duration: commonDur, taps: 0 },
+          { id: 0, time: p.time, lanes: [laneR], type: 'hold', duration: commonDur, taps: 0 },
+        );
+        lastDoubleHoldTime = p.time;
+        lastHoldTime = p.time;
+        lastHoldEnd = p.time + commonDur;
+        lastHoldLane = laneR;
+        holdChainCount = 0;
+        lastTime = p.time;
+        skipUntilTime = p.time + commonDur + 0.12;
+        continue;
+      }
+    }
+
+    // --- PATTERN 3: Alternating Hold Chain (L -> R -> L legato chord/melody handoffs) ---
+    const isInChainWindow =
+      lastHoldLane >= 0 &&
+      holdChainCount >= 1 &&
+      holdChainCount < 4 &&
+      p.time >= lastHoldEnd - 0.025 &&
+      p.time - lastHoldEnd <= 0.30;
+
+    if (
+      profile.allowHold &&
+      isInChainWindow &&
+      p.flatness < 0.54 &&
+      gapToNext >= profile.minHoldSec + 0.06
+    ) {
+      const maxWin = Math.min(profile.maxHoldSec, gapToNext - (difficulty === 'easy' ? 0.10 : 0.02));
+      const peakS = combinedSustainAt(p.frame);
+      if (peakS >= 0.18 && maxWin >= profile.minHoldSec) {
+        const maxFrames = Math.round(maxWin / features.hopSec);
+        const thresh = peakS * 0.56;
+        let endF = p.frame;
+        for (let f = p.frame + 1; f < Math.min(features.frameCount - 1, p.frame + maxFrames); f++) {
+          if (combinedSustainAt(f) >= thresh) endF = f;
+          else break;
+        }
+        let holdDur = Math.min((endF - p.frame) * features.hopSec, maxWin);
+        if (holdDur >= Math.max(0.32, profile.minHoldSec)) {
+          const nextHand: 'L' | 'R' = handOfLane(lastHoldLane) === 'L' ? 'R' : 'L';
+          const lane = pickLaneInHand(nextHand, p.centroid);
+          rawEvents.push({
+            id: 0,
+            time: p.time,
+            lanes: [lane],
+            type: 'hold',
+            duration: holdDur,
+            taps: 0,
+          });
+          lastHoldTime = p.time;
+          lastHoldEnd = p.time + holdDur;
+          lastHoldLane = lane;
+          holdChainCount++;
+          lastHand = nextHand;
+          prevLane = lane;
+          prevFrame = p.frame;
+          lastTime = p.time;
+          skipUntilTime = p.time + holdDur - (difficulty === 'easy' ? -0.10 : 0.02);
+          continue;
+        }
+      }
+    }
+
+    // --- MULTI chord tile (heavy cross-band downbeats / chorus impacts) ---
     const multiCooldown = isCalibrated
       ? isPlus
         ? 0.65
@@ -752,48 +940,143 @@ export function generateChartFromMono(
       });
       lastMultiTime = p.time;
       lastTime = p.time;
+      holdChainCount = 0;
       continue;
     }
 
-    // HOLD tile (NEVER swallows an upcoming accepted beat/combo!)
-    if (
-      profile.allowHold &&
-      p.flatness < 0.42 &&
-      p.time - lastHoldTime >= (difficulty === 'easy' ? 1.4 : 1.0) &&
-      gapToNext >= profile.minHoldSec + 0.16
-    ) {
-      const peakSustain = features.sustainEnergy[p.frame];
-      if (peakSustain > 0.22) {
-        const maxHoldWindow = Math.min(profile.maxHoldSec, gapToNext - 0.14);
-        const maxFrames = Math.round(maxHoldWindow / features.hopSec);
-        const minHoldThresh = peakSustain * 0.55;
-        let holdEndFrame = p.frame;
-        for (let f = p.frame + 1; f < Math.min(features.frameCount - 1, p.frame + maxFrames); f++) {
-          if (features.sustainEnergy[f] >= minHoldThresh) holdEndFrame = f;
-          else break;
-        }
-        let holdDur = (holdEndFrame - p.frame) * features.hopSec;
-        holdDur = Math.min(holdDur, maxHoldWindow);
-
-        if (holdDur >= profile.minHoldSec) {
-          const halfBeat = beatTrack.beatPeriod / 2;
-          const snappedDur = Math.round(holdDur / halfBeat) * halfBeat;
-          if (snappedDur >= profile.minHoldSec && snappedDur <= maxHoldWindow) {
-            holdDur = snappedDur;
+    // --- HOLD tile (Single Hold OR Pattern 1: Hold + Opposite-Hand Single Taps) ---
+    const holdCooldown = difficulty === 'easy' ? 0.9 : 0.60;
+    if (profile.allowHold && p.flatness < 0.56 && p.time - lastHoldTime >= holdCooldown) {
+      // A) Clean single hold when gap to next note fits naturally
+      if (gapToNext >= profile.minHoldSec + 0.14) {
+        const peakS = combinedSustainAt(p.frame);
+        if (peakS >= 0.18) {
+          // Reserve room for crisp handoff if next note could chain into another hold
+          const maxHoldWindow = Math.min(profile.maxHoldSec, gapToNext - (difficulty === 'easy' ? 0.12 : 0.02));
+          const maxFrames = Math.round(maxHoldWindow / features.hopSec);
+          const minHoldThresh = peakS * 0.56;
+          let holdEndFrame = p.frame;
+          for (let f = p.frame + 1; f < Math.min(features.frameCount - 1, p.frame + maxFrames); f++) {
+            if (combinedSustainAt(f) >= minHoldThresh) holdEndFrame = f;
+            else break;
           }
-          const lane = chooseNextLane(p.frame, p.centroid, ioi);
-          rawEvents.push({
-            id: 0,
-            time: p.time,
-            lanes: [lane],
-            type: 'hold',
-            duration: holdDur,
-            taps: 0,
-          });
-          lastHoldTime = p.time;
-          lastTime = p.time;
-          skipUntilTime = p.time + holdDur + 0.12;
-          continue;
+          let holdDur = Math.min((holdEndFrame - p.frame) * features.hopSec, maxHoldWindow);
+
+          if (holdDur >= profile.minHoldSec) {
+            const halfBeat = beatTrack.beatPeriod / 2;
+            const snappedDur = Math.round(holdDur / halfBeat) * halfBeat;
+            if (snappedDur >= profile.minHoldSec && snappedDur <= maxHoldWindow) {
+              holdDur = snappedDur;
+            }
+            const lane =
+              lastHoldLane >= 0 && p.time - lastHoldEnd <= 0.45
+                ? pickLaneInHand(handOfLane(lastHoldLane) === 'L' ? 'R' : 'L', p.centroid)
+                : chooseNextLane(p.frame, p.centroid, ioi);
+            rawEvents.push({
+              id: 0,
+              time: p.time,
+              lanes: [lane],
+              type: 'hold',
+              duration: holdDur,
+              taps: 0,
+            });
+            lastHoldTime = p.time;
+            lastHoldEnd = p.time + holdDur;
+            lastHoldLane = lane;
+            holdChainCount = 1;
+            lastHand = handOfLane(lane);
+            prevLane = lane;
+            prevFrame = p.frame;
+            lastTime = p.time;
+            skipUntilTime = p.time + holdDur + (difficulty === 'easy' ? 0.10 : -0.02);
+            continue;
+          }
+        }
+      }
+
+      // B) PATTERN 1: Hold on one hand while opposite hand plays 1..4 ordinary single taps!
+      if (
+        difficulty !== 'easy' &&
+        p.time - lastHoldWithTapsTime >= 2.8 &&
+        p.flatness < 0.54 &&
+        gapToNext < profile.minHoldSec + 0.14
+      ) {
+        const bPeak = features.bassSustain[p.frame];
+        const mPeak = features.melodySustain[p.frame];
+        const useBass = bPeak >= mPeak && bPeak >= 0.30;
+        const useMel = !useBass && mPeak >= 0.30;
+
+        if (useBass || useMel) {
+          const susEnv = useBass ? features.bassSustain : features.melodySustain;
+          const susSpan = measureHoldSpan(susEnv, p.frame, 1.65, 0.58);
+          if (susSpan >= 0.55) {
+            const minTapGap = difficulty === 'hard' || difficulty === 'beatz_plus' ? 0.10 : 0.13;
+            const companions: RawOnsetPeak[] = [];
+            let j = i + 1;
+            let lastTapT = p.time;
+            let blockedByCombo = false;
+
+            while (j < stream.length && companions.length < 4) {
+              const nxt = stream[j];
+              if (nxt.kind === 'combo') {
+                if (nxt.time < p.time + susSpan + 0.12) blockedByCombo = true;
+                break;
+              }
+              if (nxt.time > p.time + susSpan - 0.04) break;
+              if (nxt.time - lastTapT >= minTapGap) {
+                companions.push(nxt.peak);
+                lastTapT = nxt.time;
+              }
+              j++;
+            }
+
+            if (!blockedByCombo && companions.length >= 1) {
+              const holdEndT = Math.min(p.time + susSpan, lastTapT + 0.14);
+              const holdDur = Math.max(0.50, holdEndT - p.time);
+              // Hold bass on Left hand, melody on Right hand (alternating if previous hold was same hand)
+              let holdHand: 'L' | 'R' = useBass ? 'L' : 'R';
+              if (lastHoldLane >= 0 && p.time - lastHoldEnd <= 0.6) {
+                holdHand = handOfLane(lastHoldLane) === 'L' ? 'R' : 'L';
+              }
+              const tapHand: 'L' | 'R' = holdHand === 'L' ? 'R' : 'L';
+              const holdLane = pickLaneInHand(holdHand, p.centroid);
+
+              rawEvents.push({
+                id: 0,
+                time: p.time,
+                lanes: [holdLane],
+                type: 'hold',
+                duration: holdDur,
+                taps: 0,
+              });
+
+              let prevTapLane = -1;
+              for (const cp of companions) {
+                const tapLane = pickLaneInHand(tapHand, cp.centroid, prevTapLane);
+                rawEvents.push({
+                  id: 0,
+                  time: cp.time,
+                  lanes: [tapLane],
+                  type: 'single',
+                  duration: 0,
+                  taps: 0,
+                });
+                prevTapLane = tapLane;
+              }
+
+              lastHoldWithTapsTime = p.time;
+              lastHoldTime = p.time;
+              lastHoldEnd = p.time + holdDur;
+              lastHoldLane = holdLane;
+              holdChainCount = 1;
+              lastHand = tapHand;
+              prevLane = prevTapLane >= 0 ? prevTapLane : holdLane;
+              lastTime = lastTapT;
+              skipUntilTime = p.time + holdDur + 0.08;
+              i = j - 1;
+              continue;
+            }
+          }
         }
       }
     }

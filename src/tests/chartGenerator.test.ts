@@ -569,4 +569,199 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     expect(judge.stats.miss).toBe(0);
     expect(judge.stats.combo).toBe(2);
   });
+
+  it('validates all 3 playable hold patterns and rejects illegal overlaps', () => {
+    const baseChart: Chart = {
+      trackId: 'hold-val',
+      title: 'Hold Val',
+      difficulty: 'beatz',
+      bpm: 120,
+      beatOffset: 0,
+      beats: [],
+      duration: 16,
+      events: [],
+      sectionEnergy: [],
+      sampleHopSec: 0.1,
+    };
+
+    // Pattern 1: Left-hand hold (4.0..5.5) + right-hand single taps (4.4, 4.8, 5.1) -> VALID
+    const pattern1: ChartEvent[] = [
+      { id: 1, time: 4.0, lanes: [0], type: 'hold', duration: 1.5, taps: 0 },
+      { id: 2, time: 4.4, lanes: [2], type: 'single', duration: 0, taps: 0 },
+      { id: 3, time: 4.8, lanes: [3], type: 'single', duration: 0, taps: 0 },
+      { id: 4, time: 5.1, lanes: [2], type: 'single', duration: 0, taps: 0 },
+    ];
+    expect(validateChart({ ...baseChart, events: pattern1 }).valid).toBe(true);
+
+    // Illegal same-hand tap during left-hand hold -> INVALID
+    const badSameHand: ChartEvent[] = [
+      { id: 1, time: 4.0, lanes: [0], type: 'hold', duration: 1.5, taps: 0 },
+      { id: 2, time: 4.6, lanes: [1], type: 'single', duration: 0, taps: 0 },
+    ];
+    expect(validateChart({ ...baseChart, events: badSameHand }).valid).toBe(false);
+    // Sanitizer relocates it safely to opposite hand!
+    const fixedSameHand = sanitizeChartEvents(badSameHand, 16, 'beatz');
+    expect(validateChart({ ...baseChart, events: fixedSameHand }).valid).toBe(true);
+
+    // Pattern 2: Synchronized Double Hold (1 L + 1 R, matching duration) -> VALID
+    const pattern2: ChartEvent[] = [
+      { id: 1, time: 6.0, lanes: [0], type: 'hold', duration: 1.2, taps: 0 },
+      { id: 2, time: 6.0, lanes: [3], type: 'hold', duration: 1.2, taps: 0 },
+    ];
+    expect(validateChart({ ...baseChart, events: pattern2 }).valid).toBe(true);
+
+    // Illegal staggered hold overlap -> INVALID
+    const badStaggered: ChartEvent[] = [
+      { id: 1, time: 7.0, lanes: [0], type: 'hold', duration: 1.5, taps: 0 },
+      { id: 2, time: 7.6, lanes: [3], type: 'hold', duration: 1.0, taps: 0 },
+    ];
+    expect(validateChart({ ...baseChart, events: badStaggered }).valid).toBe(false);
+
+    // Illegal 3 simultaneous holds -> INVALID
+    const badTripleHold: ChartEvent[] = [
+      { id: 1, time: 8.0, lanes: [0], type: 'hold', duration: 1.0, taps: 0 },
+      { id: 2, time: 8.0, lanes: [2], type: 'hold', duration: 1.0, taps: 0 },
+      { id: 3, time: 8.0, lanes: [3], type: 'hold', duration: 1.0, taps: 0 },
+    ];
+    expect(validateChart({ ...baseChart, events: badTripleHold }).valid).toBe(false);
+
+    // Pattern 3: Alternating Hold Chain (L -> R -> L crisp handoff) -> VALID
+    const pattern3: ChartEvent[] = [
+      { id: 1, time: 4.0, lanes: [0], type: 'hold', duration: 0.9, taps: 0 },
+      { id: 2, time: 4.9, lanes: [2], type: 'hold', duration: 0.9, taps: 0 },
+      { id: 3, time: 5.8, lanes: [1], type: 'hold', duration: 0.9, taps: 0 },
+    ];
+    expect(validateChart({ ...baseChart, events: pattern3 }).valid).toBe(true);
+
+    // Illegal same-lane back-to-back overlapping hold -> INVALID
+    const badSameLane: ChartEvent[] = [
+      { id: 1, time: 4.0, lanes: [0], type: 'hold', duration: 0.9, taps: 0 },
+      { id: 2, time: 4.9, lanes: [0], type: 'hold', duration: 0.9, taps: 0 },
+    ];
+    expect(validateChart({ ...baseChart, events: badSameLane }).valid).toBe(false);
+  });
+
+  it('turns sustained tonal/vibrato notes into HOLD (not COMBO) and generates real hold patterns', () => {
+    const addSustainedTone = (
+      buf: Float32Array,
+      t0: number,
+      durSec: number,
+      freq: number,
+      amp = 0.36,
+      vibratoHz = 0,
+    ) => {
+      const start = Math.floor(t0 * SR);
+      const dur = Math.floor(durSec * SR);
+      let phase = 0;
+      for (let i = 0; i < dur && start + i < buf.length; i++) {
+        const dt = i / SR;
+        const attack = Math.min(1, dt / 0.015);
+        const release = Math.min(1, (durSec - dt) / 0.05);
+        const vib = vibratoHz > 0 ? 1 + 0.12 * Math.sin(2 * Math.PI * vibratoHz * dt) : 1;
+        phase += (2 * Math.PI * freq) / SR;
+        buf[start + i] +=
+          (Math.sin(phase) + 0.25 * Math.sin(phase * 2)) * attack * release * vib * amp;
+      }
+    };
+
+    const addBellTap = (buf: Float32Array, t0: number, freq: number, amp = 0.45) => {
+      const start = Math.floor(t0 * SR);
+      const dur = Math.floor(0.065 * SR);
+      for (let i = 0; i < dur && start + i < buf.length; i++) {
+        const dt = i / SR;
+        buf[start + i] += Math.sin(2 * Math.PI * freq * dt) * Math.exp(-dt * 40) * amp;
+      }
+    };
+
+    // 1. Sustained vibrato note -> MUST produce ZERO combo tiles and at least one HOLD!
+    const vibTrack = new Float32Array(SR * 12);
+    addSustainedTone(vibTrack, 3.6, 1.8, 330, 0.55, 11);
+    addSustainedTone(vibTrack, 6.2, 1.6, 440, 0.55, 12);
+    addSustainedTone(vibTrack, 8.6, 1.5, 392, 0.55, 10);
+    const vibChart = generateChartFromMono(vibTrack, SR, {
+      trackId: 'vib-hold',
+      title: 'Vib Hold',
+      difficulty: 'beatz',
+    });
+    expect(vibChart.events.filter((e) => e.type === 'combo').length).toBe(0);
+    expect(vibChart.events.filter((e) => e.type === 'hold').length).toBeGreaterThanOrEqual(1);
+    expect(validateChart(vibChart).valid).toBe(true);
+
+    // 2. Dual-band sustained chords -> MUST produce synchronized Double Hold (1 L + 1 R)
+    const chordPadTrack = new Float32Array(SR * 14);
+    const roots = [110, 146.83, 130.81, 164.81];
+    for (let k = 0; k < 4; k++) {
+      const t0 = 3.6 + k * 2.1;
+      addSustainedTone(chordPadTrack, t0, 1.35, roots[k], 0.42);
+      addSustainedTone(chordPadTrack, t0, 1.35, roots[k] * 4, 0.36);
+    }
+    const doubleChart = generateChartFromMono(chordPadTrack, SR, {
+      trackId: 'double-hold',
+      title: 'Double Hold',
+      difficulty: 'beatz',
+    });
+    const dHolds = doubleChart.events.filter((e) => e.type === 'hold');
+    const hasDoubleHold = dHolds.some((a, i) =>
+      dHolds.some(
+        (b, j) =>
+          j > i &&
+          Math.abs(b.time - a.time) < 0.015 &&
+          (a.lanes[0] < 2) !== (b.lanes[0] < 2),
+      ),
+    );
+    expect(hasDoubleHold).toBe(true);
+    expect(validateChart(doubleChart).valid).toBe(true);
+
+    // 3. Long bass sustain + rapid high bell taps on top -> Pattern 1 (Hold + Opposite-Hand Taps)
+    const p1Track = new Float32Array(SR * 14);
+    for (let k = 0; k < 3; k++) {
+      const t0 = 3.6 + k * 3.0;
+      addSustainedTone(p1Track, t0, 1.6, 110 + k * 18, 0.50);
+      addBellTap(p1Track, t0 + 0.35, 1100, 0.48);
+      addBellTap(p1Track, t0 + 0.70, 1320, 0.48);
+      addBellTap(p1Track, t0 + 1.05, 1560, 0.48);
+    }
+    const p1Chart = generateChartFromMono(p1Track, SR, {
+      trackId: 'p1-hold',
+      title: 'Pattern 1',
+      difficulty: 'beatz',
+    });
+    const hasHoldWithOppositeTap = p1Chart.events.some(
+      (h) =>
+        h.type === 'hold' &&
+        p1Chart.events.some(
+          (s) =>
+            s.type === 'single' &&
+            s.time > h.time + 0.05 &&
+            s.time < h.time + h.duration - 0.02 &&
+            (s.lanes[0] < 2) !== (h.lanes[0] < 2),
+        ),
+    );
+    expect(hasHoldWithOppositeTap).toBe(true);
+    expect(validateChart(p1Chart).valid).toBe(true);
+
+    // 4. Back-to-back legato chords (0.9s each) -> Pattern 3 (Alternating Hold Chain L <-> R)
+    const chainTrack = new Float32Array(SR * 12);
+    const chainFreqs = [220, 293.66, 261.63, 329.63, 246.94, 392.0];
+    for (let k = 0; k < chainFreqs.length; k++) {
+      addSustainedTone(chainTrack, 3.5 + k * 0.9, 0.88, chainFreqs[k], 0.50);
+    }
+    const chainChart = generateChartFromMono(chainTrack, SR, {
+      trackId: 'chain-hold',
+      title: 'Chain Hold',
+      difficulty: 'beatz',
+    });
+    const cHolds = chainChart.events.filter((e) => e.type === 'hold');
+    const hasAltChain = cHolds.some((a, i) => {
+      if (i + 1 >= cHolds.length) return false;
+      const b = cHolds[i + 1];
+      return (
+        b.time >= a.time + a.duration - 0.03 &&
+        b.time - (a.time + a.duration) <= 0.35 &&
+        (a.lanes[0] < 2) !== (b.lanes[0] < 2)
+      );
+    });
+    expect(hasAltChain).toBe(true);
+    expect(validateChart(chainChart).valid).toBe(true);
+  });
 });

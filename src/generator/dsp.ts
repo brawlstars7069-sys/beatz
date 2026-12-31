@@ -39,6 +39,10 @@ export interface AudioFeatures {
   flatness: Float32Array;
   /** Short-term tonal sustain energy (bass + mid + lead, normalized [0..1]). */
   sustainEnergy: Float32Array;
+  /** Short-term low-band sustain energy (60-350 Hz, normalized [0..1]). */
+  bassSustain: Float32Array;
+  /** Short-term melodic sustain energy (350-3500 Hz, normalized [0..1]). */
+  melodySustain: Float32Array;
   /** Mid+high micro-onset density proxy for snare rolls / build-ups. */
   rollFlux: Float32Array;
   /** Per-frame L2-normalized 8-band Mel timbre vector (length = frameCount * TIMBRE_DIMS). */
@@ -282,6 +286,8 @@ export function analyzeAudioFeatures(
   const centroid = new Float32Array(frameCount);
   const flatness = new Float32Array(frameCount);
   const sustainRaw = new Float32Array(frameCount);
+  const bassSusRaw = new Float32Array(frameCount);
+  const melodySusRaw = new Float32Array(frameCount);
   const timbreVecs = new Float32Array(frameCount * TIMBRE_DIMS);
 
   const hzPerBin = sampleRate / FFT_SIZE;
@@ -350,6 +356,10 @@ export function analyzeAudioFeatures(
     let fAir = 0;
     let sustainSum = 0;
     let sustainCnt = 0;
+    let bassSusSum = 0;
+    let bassSusCnt = 0;
+    let melSusSum = 0;
+    let melSusCnt = 0;
 
     if (f >= 1) {
       for (let m = 0; m < MEL_BANDS; m++) {
@@ -378,12 +388,30 @@ export function analyzeAudioFeatures(
           sustainSum += cur;
           sustainCnt++;
         }
+        if (hz >= 60 && hz <= 350) {
+          bassSusSum += cur;
+          bassSusCnt++;
+        }
+        if (hz > 350 && hz <= 3500) {
+          melSusSum += cur;
+          melSusCnt++;
+        }
       }
     } else {
       for (let m = 0; m < MEL_BANDS; m++) {
+        const cur = melLog[m];
+        const hz = filters[m].centerHz;
         if (grpIsTonal(bandGroup[m])) {
-          sustainSum += melLog[m];
+          sustainSum += cur;
           sustainCnt++;
+        }
+        if (hz >= 60 && hz <= 350) {
+          bassSusSum += cur;
+          bassSusCnt++;
+        }
+        if (hz > 350 && hz <= 3500) {
+          melSusSum += cur;
+          melSusCnt++;
         }
       }
     }
@@ -394,6 +422,8 @@ export function analyzeAudioFeatures(
     lead[f] = fLead / Math.max(1, counts[3]);
     air[f] = fAir / Math.max(1, counts[4]);
     sustainRaw[f] = sustainSum / Math.max(1, sustainCnt);
+    bassSusRaw[f] = bassSusSum / Math.max(1, bassSusCnt);
+    melodySusRaw[f] = melSusSum / Math.max(1, melSusCnt);
 
     // Melodic contour across 200-3500 Hz using only Mel bands above frame median
     melSortScratch.sort((a, b) => a - b);
@@ -506,6 +536,10 @@ export function analyzeAudioFeatures(
   const sustainHalfWin = Math.max(1, Math.round(0.045 / hopSec));
   const sustainEnergy = movingAverage(sustainRaw, sustainHalfWin);
   normalizeByPercentile(sustainEnergy, 0.97, 1.0);
+  const bassSustain = movingAverage(bassSusRaw, sustainHalfWin);
+  normalizeByPercentile(bassSustain, 0.97, 1.0);
+  const melodySustain = movingAverage(melodySusRaw, sustainHalfWin);
+  normalizeByPercentile(melodySustain, 0.97, 1.0);
 
   // Smooth roll flux over ~180ms for snare rolls / build-ups
   const rollHalfWin = Math.max(2, Math.round(0.09 / hopSec));
@@ -530,6 +564,8 @@ export function analyzeAudioFeatures(
     centroid,
     flatness,
     sustainEnergy,
+    bassSustain,
+    melodySustain,
     rollFlux,
     timbreVecs,
   };

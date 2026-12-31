@@ -301,6 +301,30 @@ export class HighwayRenderer {
     // Draw farthest first
     visible.sort((a, b) => b.event.time - a.event.time);
 
+    // Draw horizontal neon connector bridge linking synchronized Double Holds
+    const holdVisible = visible.filter(
+      (re) => re.event.type === 'hold' && re.state === 'pending',
+    );
+    for (let i = 0; i < holdVisible.length; i++) {
+      const a = holdVisible[i];
+      for (let j = i + 1; j < holdVisible.length; j++) {
+        const b = holdVisible[j];
+        if (Math.abs(a.event.time - b.event.time) >= 0.015) continue;
+        const prog = 1 - (a.event.time - audioTime) / approachSec;
+        if (prog < 0.05 || prog > 1.08) continue;
+        const d = projectDepth(prog);
+        const sp = getRoadSpanAt(geom, d);
+        const minL = Math.min(a.event.lanes[0], b.event.lanes[0]);
+        const maxL = Math.max(a.event.lanes[0], b.event.lanes[0]);
+        const x0 = geom.centerX - sp.halfWidth + sp.halfWidth * 2 * ((minL + 0.5) / LANE_COUNT);
+        const x1 = geom.centerX - sp.halfWidth + sp.halfWidth * 2 * ((maxL + 0.5) / LANE_COUNT);
+        ctx.fillStyle = TILE_ACCENTS.holdHighlight;
+        ctx.globalAlpha = 0.72;
+        ctx.fillRect(x0, sp.y - 3, x1 - x0, 6);
+        ctx.globalAlpha = 1;
+      }
+    }
+
     for (const re of visible) {
       this.drawTile(ctx, geom, re, audioTime, approachSec);
     }

@@ -2,7 +2,13 @@ import { GRACE_PERIOD_SEC, HOLD_SAFETY_GAP_SEC, LANE_COUNT } from '../config/con
 import type { Chart, ChartEvent, Difficulty } from '../types/game';
 
 const SAME_TIME_EPSILON = 0.015;
+const DOUBLE_HOLD_DUR_EPSILON = 0.06;
+const HANDOFF_EPSILON = 0.025;
 const TRACK_END_MARGIN_SEC = 0.1;
+
+function handOf(lane: number): 'L' | 'R' {
+  return lane < 2 ? 'L' : 'R';
+}
 
 function sortEvents(events: ChartEvent[]): ChartEvent[] {
   return [...events].sort((a, b) => {
@@ -26,9 +32,22 @@ function normalizeLanes(lanes: number[]): number[] {
   return Array.from(unique).sort((a, b) => a - b);
 }
 
+interface ActiveLong {
+  type: 'hold' | 'combo';
+  lane: number;
+  start: number;
+  end: number; // time + duration
+  busyUntil: number; // same-lane safety end
+}
+
 /**
  * Sanitizes a raw list of chart events so all musical, physical, and difficulty
  * invariants are guaranteed before gameplay or unit-test inspection.
+ *
+ * Supports all 3 playable hold patterns on non-Easy difficulties:
+ * 1. Hold on one hand + single taps strictly on the opposite hand.
+ * 2. Synchronized Double Hold (exactly 2 holds, 1 L + 1 R, matching start & duration).
+ * 3. Alternating Hold Chains (release-to-press handoff across different lanes).
  */
 export function sanitizeChartEvents(
   rawEvents: ChartEvent[],
@@ -143,11 +162,16 @@ export function sanitizeChartEvents(
   const sorted = sortEvents(candidates);
   const result: ChartEvent[] = [];
 
-  // Track occupied windows per lane for hold/combo overlap checks
-  const laneBusyUntil: [number, number, number, number] = [0, 0, 0, 0];
-  let anyBusyUntil = 0;
+  const activeLongs: ActiveLong[] = [];
 
-  // Group events falling on the same timestamp
+  const pruneLongs = (now: number) => {
+    for (let k = activeLongs.length - 1; k >= 0; k--) {
+      if (now >= activeLongs[k].busyUntil) {
+        activeLongs.splice(k, 1);
+      }
+    }
+  };
+
   let i = 0;
   while (i < sorted.length) {
     const groupStart = sorted[i].time;
@@ -157,97 +181,152 @@ export function sanitizeChartEvents(
       i++;
     }
 
-    // If easy mode and a hold is currently active on any lane, skip simultaneous notes
-    if (difficulty === 'easy' && groupStart < anyBusyUntil) {
-      continue;
-    }
+    pruneLongs(groupStart);
 
-    // Prioritize higher-impact tile types if conflicts exist on the same beat
+    // Determine currently overlapping holds/combos at groupStart
+    const comboActive = activeLongs.some((a) => a.type === 'combo' && groupStart < a.end + HOLD_SAFETY_GAP_SEC);
+    if (comboActive) continue;
+
+    const overlappingHolds = activeLongs.filter(
+      (a) => a.type === 'hold' && groupStart < a.end - HANDOFF_EPSILON,
+    );
+    const sameLaneBusy = new Set<number>(
+      activeLongs.filter((a) => groupStart < a.busyUntil).map((a) => a.lane),
+    );
+    const easyBusy =
+      difficulty === 'easy' &&
+      activeLongs.some((a) => groupStart < a.end + (a.type === 'hold' ? 0.08 : HOLD_SAFETY_GAP_SEC));
+
+    // Double Hold currently occupying both hands -> no new notes permitted
+    if (overlappingHolds.length >= 2) continue;
+    if (easyBusy) continue;
+
+    // Prioritize combo > multi > hold > single inside the same timestamp group
     const priority = (e: ChartEvent) =>
       e.type === 'combo' ? 4 : e.type === 'multi' ? 3 : e.type === 'hold' ? 2 : 1;
     group.sort((a, b) => priority(b) - priority(a) || a.lanes[0] - b.lanes[0]);
 
     const acceptedAtTime: ChartEvent[] = [];
     const occupiedLanesAtTime = new Set<number>();
-
-    // Track if a combo or multi already claimed this timestamp
-    let hasLongOrChordAtTime = false;
+    const acceptedHoldsAtTime: ChartEvent[] = [];
+    let hasComboOrMulti = false;
 
     for (const ev of group) {
       if (ev.type === 'combo') {
-        if (hasLongOrChordAtTime || groupStart < anyBusyUntil) continue;
+        if (hasComboOrMulti || acceptedAtTime.length > 0 || overlappingHolds.length > 0) continue;
         const lane = ev.lanes[0];
-        if (groupStart < laneBusyUntil[lane]) continue;
-
+        if (sameLaneBusy.has(lane)) continue;
         acceptedAtTime.push(ev);
         occupiedLanesAtTime.add(lane);
-        hasLongOrChordAtTime = true;
-        const endBusy = ev.time + ev.duration + HOLD_SAFETY_GAP_SEC;
-        laneBusyUntil[lane] = Math.max(laneBusyUntil[lane], endBusy);
-        anyBusyUntil = Math.max(anyBusyUntil, endBusy);
+        hasComboOrMulti = true;
+        activeLongs.push({
+          type: 'combo',
+          lane,
+          start: ev.time,
+          end: ev.time + ev.duration,
+          busyUntil: ev.time + ev.duration + HOLD_SAFETY_GAP_SEC,
+        });
         continue;
       }
 
       if (ev.type === 'multi') {
-        if (hasLongOrChordAtTime || groupStart < anyBusyUntil) continue;
+        // Multi chords never overlap an active hold
+        if (hasComboOrMulti || acceptedAtTime.length > 0 || overlappingHolds.length > 0) continue;
         const freeLanes = ev.lanes.filter(
-          (l) => !occupiedLanesAtTime.has(l) && groupStart >= laneBusyUntil[l],
+          (l) => !occupiedLanesAtTime.has(l) && !sameLaneBusy.has(l),
         );
         if (freeLanes.length < 2) {
           if (freeLanes.length === 1) {
-            acceptedAtTime.push({
-              ...ev,
-              type: 'single',
-              lanes: [freeLanes[0]],
-            });
+            acceptedAtTime.push({ ...ev, type: 'single', lanes: [freeLanes[0]] });
             occupiedLanesAtTime.add(freeLanes[0]);
           }
           continue;
         }
         acceptedAtTime.push({ ...ev, lanes: freeLanes });
         for (const l of freeLanes) occupiedLanesAtTime.add(l);
-        hasLongOrChordAtTime = true;
+        hasComboOrMulti = true;
         continue;
       }
 
       if (ev.type === 'hold') {
         const lane = ev.lanes[0];
-        if (occupiedLanesAtTime.has(lane) || groupStart < laneBusyUntil[lane]) continue;
-        if (difficulty === 'easy' && acceptedAtTime.length > 0) continue;
-        // Avoid overlapping a combo with a simultaneous hold
-        if (acceptedAtTime.some((a) => a.type === 'combo' || a.type === 'multi')) continue;
+        if (hasComboOrMulti || occupiedLanesAtTime.has(lane) || sameLaneBusy.has(lane)) continue;
+        // Staggered overlapping holds forbidden
+        if (overlappingHolds.length > 0) continue;
+        // Cannot mix a hold with a single at the same timestamp
+        if (acceptedAtTime.some((a) => a.type === 'single')) continue;
 
-        // Avoid placing two overlapping holds on different lanes simultaneously
-        if (groupStart < anyBusyUntil) continue;
-
-        acceptedAtTime.push(ev);
-        occupiedLanesAtTime.add(lane);
-        const endBusy = ev.time + ev.duration + HOLD_SAFETY_GAP_SEC;
-        laneBusyUntil[lane] = Math.max(laneBusyUntil[lane], endBusy);
-        anyBusyUntil = Math.max(anyBusyUntil, endBusy);
+        if (acceptedHoldsAtTime.length === 0) {
+          acceptedHoldsAtTime.push(ev);
+          acceptedAtTime.push(ev);
+          occupiedLanesAtTime.add(lane);
+          activeLongs.push({
+            type: 'hold',
+            lane,
+            start: ev.time,
+            end: ev.time + ev.duration,
+            busyUntil: ev.time + ev.duration + HOLD_SAFETY_GAP_SEC,
+          });
+        } else if (
+          difficulty !== 'easy' &&
+          acceptedHoldsAtTime.length === 1
+        ) {
+          // Pattern 2: Synchronized Double Hold (1 L + 1 R, matching duration)
+          const first = acceptedHoldsAtTime[0];
+          const diffHand = handOf(lane) !== handOf(first.lanes[0]);
+          const durMatch = Math.abs(ev.duration - first.duration) < DOUBLE_HOLD_DUR_EPSILON;
+          if (diffHand && durMatch) {
+            const alignedEv: ChartEvent = { ...ev, duration: first.duration };
+            acceptedHoldsAtTime.push(alignedEv);
+            acceptedAtTime.push(alignedEv);
+            occupiedLanesAtTime.add(lane);
+            activeLongs.push({
+              type: 'hold',
+              lane,
+              start: alignedEv.time,
+              end: alignedEv.time + alignedEv.duration,
+              busyUntil: alignedEv.time + alignedEv.duration + HOLD_SAFETY_GAP_SEC,
+            });
+          }
+        }
         continue;
       }
 
       // Single event
-      if (hasLongOrChordAtTime) continue;
+      if (hasComboOrMulti || acceptedHoldsAtTime.length > 0) continue;
       if (difficulty === 'easy' && acceptedAtTime.length > 0) continue;
 
       let chosenLane = ev.lanes[0];
-      if (occupiedLanesAtTime.has(chosenLane) || groupStart < laneBusyUntil[chosenLane]) {
-        continue;
+
+      // Pattern 1: if 1 hold is active, single tap MUST be on the opposite hand!
+      const holdHandLocked: 'L' | 'R' | null =
+        overlappingHolds.length === 1 ? handOf(overlappingHolds[0].lane) : null;
+      const isAllowedLane = (l: number): boolean => {
+        if (occupiedLanesAtTime.has(l) || sameLaneBusy.has(l)) return false;
+        if (holdHandLocked && handOf(l) === holdHandLocked) return false;
+        return true;
+      };
+
+      if (!isAllowedLane(chosenLane)) {
+        // Relocate to opposite hand if hold is active
+        if (holdHandLocked) {
+          const opp = holdHandLocked === 'L' ? [2, 3] : [0, 1];
+          const alt = opp.find((l) => isAllowedLane(l));
+          if (alt === undefined) continue;
+          chosenLane = alt;
+        } else {
+          continue;
+        }
       }
 
       // Enforce rule: single tiles at the same timestamp cannot occupy adjacent lanes!
       const singleLanes = acceptedAtTime
         .filter((a) => a.type === 'single')
         .map((a) => a.lanes[0]);
-
-      const violatesAdjacent = singleLanes.some((l) => Math.abs(l - chosenLane) < 2);
-      if (violatesAdjacent) {
-        // Attempt to relocate to a valid non-adjacent lane (e.g. 0<->2, 0<->3, 1<->3)
+      if (singleLanes.some((l) => Math.abs(l - chosenLane) < 2)) {
         let relocated = -1;
         for (let cand = 0; cand < LANE_COUNT; cand++) {
-          if (occupiedLanesAtTime.has(cand) || groupStart < laneBusyUntil[cand]) continue;
+          if (!isAllowedLane(cand)) continue;
           if (singleLanes.every((l) => Math.abs(l - cand) >= 2)) {
             relocated = cand;
             break;
@@ -261,7 +340,6 @@ export function sanitizeChartEvents(
       occupiedLanesAtTime.add(chosenLane);
     }
 
-    // Re-sort accepted events at this timestamp by lane ascending
     acceptedAtTime.sort((a, b) => a.lanes[0] - b.lanes[0]);
     for (const ev of acceptedAtTime) {
       result.push({
@@ -282,7 +360,7 @@ export interface ValidationResult {
 }
 
 /**
- * Verifies every invariant of a finalized Chart. Used by tests and runtime sanity checks.
+ * Verifies every invariant of a finalized Chart including all 3 valid hold patterns.
  */
 export function validateChart(chart: Chart): ValidationResult {
   const errors: string[] = [];
@@ -297,7 +375,9 @@ export function validateChart(chart: Chart): ValidationResult {
     }
 
     if (ev.time + ev.duration > maxEnd + 1e-6) {
-      errors.push(`Event #${ev.id} exceeds track duration (${(ev.time + ev.duration).toFixed(3)}s > ${maxEnd.toFixed(3)}s)`);
+      errors.push(
+        `Event #${ev.id} exceeds track duration (${(ev.time + ev.duration).toFixed(3)}s > ${maxEnd.toFixed(3)}s)`,
+      );
     }
 
     if (i > 0) {
@@ -330,13 +410,77 @@ export function validateChart(chart: Chart): ValidationResult {
     }
   }
 
-  // Check overlapping hold/combo events
+  // Group hold/combo events to validate Double Hold, Alternating Chain, and same-lane safety
   const longs = events.filter((e) => e.type === 'hold' || e.type === 'combo');
-  for (let i = 1; i < longs.length; i++) {
-    const prev = longs[i - 1];
-    const cur = longs[i];
-    if (cur.time < prev.time + prev.duration + HOLD_SAFETY_GAP_SEC - 0.01) {
-      errors.push(`Hold/combo overlap between #${prev.id} and #${cur.id}`);
+
+  // Track active holds to detect Double Holds and forbid staggered/3+ holds
+  const holdEvents = longs.filter((e) => e.type === 'hold');
+  for (let i = 0; i < holdEvents.length; i++) {
+    const a = holdEvents[i];
+    let simultaneousCount = 1;
+    for (let j = 0; j < holdEvents.length; j++) {
+      if (i === j) continue;
+      const b = holdEvents[j];
+      const sameStart = Math.abs(b.time - a.time) < SAME_TIME_EPSILON;
+      if (sameStart) {
+        simultaneousCount++;
+        if (b.lanes[0] === a.lanes[0]) {
+          errors.push(`Duplicate simultaneous hold on lane ${a.lanes[0]} (#${a.id} & #${b.id})`);
+        } else if (handOf(b.lanes[0]) === handOf(a.lanes[0])) {
+          errors.push(`Double hold must use opposite hands (#${a.id} & #${b.id})`);
+        } else if (Math.abs(b.duration - a.duration) >= DOUBLE_HOLD_DUR_EPSILON) {
+          errors.push(`Double hold duration mismatch (#${a.id} & #${b.id})`);
+        }
+        continue;
+      }
+      // Check staggered overlap (only flagged for b starting after a)
+      if (b.time > a.time) {
+        if (b.lanes[0] === a.lanes[0]) {
+          if (b.time < a.time + a.duration + HOLD_SAFETY_GAP_SEC - 0.01) {
+            errors.push(`Same-lane hold overlap between #${a.id} and #${b.id}`);
+          }
+        } else {
+          // Cross-lane staggered overlap (allow crisp alternating handoff within HANDOFF_EPSILON)
+          if (b.time < a.time + a.duration - HANDOFF_EPSILON - 0.005) {
+            errors.push(`Staggered hold overlap between #${a.id} and #${b.id}`);
+          }
+        }
+      }
+    }
+    if (simultaneousCount > 2) {
+      errors.push(`More than 2 simultaneous holds at ${a.time.toFixed(3)}s (#${a.id})`);
+    }
+    if (chart.difficulty === 'easy' && simultaneousCount > 1) {
+      errors.push(`Easy chart cannot contain double hold (#${a.id})`);
+    }
+  }
+
+  // Combo events must never overlap any other hold/combo/single/multi
+  for (const c of longs.filter((e) => e.type === 'combo')) {
+    const cEnd = c.time + c.duration;
+    for (const ev of events) {
+      if (ev.id === c.id) continue;
+      if (ev.time >= c.time - 0.005 && ev.time < cEnd + HOLD_SAFETY_GAP_SEC - 0.01) {
+        errors.push(`Combo #${c.id} overlaps event #${ev.id}`);
+      }
+    }
+  }
+
+  // Verify notes during active holds obey Pattern 1 (opposite hand single only; none during double hold)
+  for (const ev of events) {
+    if (ev.type === 'hold' || ev.type === 'combo') continue;
+    const activeHolds = holdEvents.filter(
+      (h) => ev.time >= h.time - 0.005 && ev.time < h.time + h.duration - HANDOFF_EPSILON - 0.005,
+    );
+    if (activeHolds.length >= 2) {
+      errors.push(`Event #${ev.id} occurs during a double hold`);
+    } else if (activeHolds.length === 1) {
+      const h = activeHolds[0];
+      if (ev.type !== 'single') {
+        errors.push(`Non-single event #${ev.id} (${ev.type}) overlaps active hold #${h.id}`);
+      } else if (handOf(ev.lanes[0]) === handOf(h.lanes[0])) {
+        errors.push(`Same-hand single #${ev.id} overlaps active hold #${h.id}`);
+      }
     }
   }
 
