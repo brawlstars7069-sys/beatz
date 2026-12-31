@@ -37,19 +37,8 @@ interface BokehParticle {
   hueBias: number; // 0 = icy blue, 1 = cyan/white, 2 = warm tint on overdrive
 }
 
-const VFD_MAX_COLS = 32;
-const VFD_SEG_COUNT = 12;
-const VFD_HOLD_SEC = 0.24;
-const VFD_FALL_SEGS_PER_SEC = 6.5;
-
-const FREQ_LABELS: Array<{ normX: number; text: string }> = [
-  { normX: 0.04, text: '63Hz' },
-  { normX: 0.13, text: '160Hz' },
-  { normX: 0.22, text: '400Hz' },
-  { normX: 0.78, text: '2.5kHz' },
-  { normX: 0.87, text: '6.3kHz' },
-  { normX: 0.96, text: '16kHz' },
-];
+const EQ_BANDS = 15;
+const EQ_SLOTS = 28;
 
 function lerpVal(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -96,10 +85,10 @@ export class SonyReactiveBackground {
   private smoothBuildup = 0;
   private smoothBrightness = 0.5;
 
-  // JDM VFD per-column state
-  private vfdLevels = new Float32Array(VFD_MAX_COLS);
-  private vfdPeaks = new Float32Array(VFD_MAX_COLS);
-  private vfdHoldTimers = new Float32Array(VFD_MAX_COLS);
+  // 15-band segmented LED horizon equalizer with per-segment phosphor afterglow trails
+  private eqLevels = new Float32Array(EQ_BANDS);
+  private eqBandRef = new Float32Array(EQ_BANDS).fill(0.55);
+  private eqSegGlow = new Float32Array(EQ_BANDS * EQ_SLOTS);
 
   constructor() {
     for (let i = 0; i < 54; i++) {
@@ -171,9 +160,9 @@ export class SonyReactiveBackground {
     this.smoothOverdrive = 0;
     this.smoothBreakdown = 0;
     this.smoothBuildup = 0;
-    this.vfdLevels.fill(0);
-    this.vfdPeaks.fill(0);
-    this.vfdHoldTimers.fill(0);
+    this.eqLevels.fill(0);
+    this.eqBandRef.fill(0.55);
+    this.eqSegGlow.fill(0);
   }
 
   public update(
@@ -278,38 +267,63 @@ export class SonyReactiveBackground {
       }
     }
 
-    // Classic JDM VFD spectrum analyzer columns (logarithmic frequency mapping)
+    // 15-band logarithmic horizon equalizer with adaptive per-band reference & phosphor afterglow
+    const decayRate = reducedEffects
+      ? 6.5
+      : Math.max(2.4, 4.0 + this.smoothOverdrive * 1.4 - this.smoothBreakdown * 1.2);
+    const decayMul = Math.exp(-dt * decayRate);
+    for (let k = 0; k < this.eqSegGlow.length; k++) {
+      const g = this.eqSegGlow[k] * decayMul;
+      this.eqSegGlow[k] = g < 0.01 ? 0 : g;
+    }
+
     const spec = bands.spectrum;
     const specLen = spec.length;
-    if (specLen > 0) {
-      for (let i = 0; i < VFD_MAX_COLS; i++) {
-        const f0 = Math.pow(i / VFD_MAX_COLS, 1.55);
-        const f1 = Math.pow((i + 1) / VFD_MAX_COLS, 1.55);
-        const b0 = Math.min(specLen - 1, Math.floor(f0 * (specLen * 0.78)));
-        const b1 = Math.max(b0, Math.min(specLen - 1, Math.floor(f1 * (specLen * 0.78))));
+    if (specLen > 2) {
+      const maxBinCap = Math.min(specLen - 1, 115);
+      for (let i = 0; i < EQ_BANDS; i++) {
+        const colNorm = i / Math.max(1, EQ_BANDS - 1);
+        const f0 = Math.pow(i / EQ_BANDS, 1.48);
+        const f1 = Math.pow((i + 1) / EQ_BANDS, 1.48);
+        const b0 = Math.max(1, Math.min(maxBinCap, Math.floor(1 + f0 * (maxBinCap - 1))));
+        const b1 = Math.max(b0, Math.min(maxBinCap, Math.floor(1 + f1 * (maxBinCap - 1))));
+
         let sum = 0;
+        let maxVal = 0;
         let cnt = 0;
         for (let b = b0; b <= b1; b++) {
-          sum += spec[b];
+          const v = spec[b];
+          sum += v;
+          if (v > maxVal) maxVal = v;
           cnt++;
         }
-        const norm = (cnt > 0 ? sum / cnt : 0) / 255;
-        // Slight high-band tilt so treble columns dance cleanly like a car stereo VFD
-        const tilt = 0.92 + (i / VFD_MAX_COLS) * 0.55;
-        const targetSeg = Math.min(VFD_SEG_COUNT, norm * tilt * VFD_SEG_COUNT * 1.15);
+        const avgVal = cnt > 0 ? sum / cnt : 0;
+        let raw = (0.65 * maxVal + 0.35 * avgVal) / 255;
+        // Pink-noise high-frequency tilt so right-side treble columns stay lively
+        raw *= 0.90 + 0.72 * Math.pow(colNorm, 0.9);
 
-        const prev = this.vfdLevels[i];
-        const rate = targetSeg > prev ? 22 : 10;
-        const cur = prev + (targetSeg - prev) * Math.min(1, dt * rate);
-        this.vfdLevels[i] = cur;
-
-        if (cur >= this.vfdPeaks[i]) {
-          this.vfdPeaks[i] = cur;
-          this.vfdHoldTimers[i] = VFD_HOLD_SEC;
-        } else if (this.vfdHoldTimers[i] > 0) {
-          this.vfdHoldTimers[i] = Math.max(0, this.vfdHoldTimers[i] - dt);
+        // Slow adaptive per-band reference peak (keeps mid/high bands balanced without faking silence)
+        const ref = this.eqBandRef[i];
+        if (raw > ref) {
+          this.eqBandRef[i] = ref + (raw - ref) * Math.min(1, dt * 4.0);
         } else {
-          this.vfdPeaks[i] = Math.max(cur, this.vfdPeaks[i] - VFD_FALL_SEGS_PER_SEC * dt);
+          this.eqBandRef[i] = ref + (0.42 - ref) * Math.min(1, dt * 0.22);
+        }
+
+        const balanced = Math.max(
+          0,
+          Math.min(1, raw / Math.max(0.38, this.eqBandRef[i] * 0.70 + 0.28)),
+        );
+        const target = Math.pow(balanced, 1.12);
+        const prev = this.eqLevels[i];
+        const rate = target > prev ? 26 : 11;
+        const cur = prev + (target - prev) * Math.min(1, dt * rate);
+        this.eqLevels[i] = cur;
+
+        const activeSlots = Math.round(cur * EQ_SLOTS);
+        const rowOff = i * EQ_SLOTS;
+        for (let s = 0; s < activeSlots; s++) {
+          this.eqSegGlow[rowOff + s] = 1.0;
         }
       }
     }
@@ -493,8 +507,8 @@ export class SonyReactiveBackground {
     }
     ctx.restore();
 
-    // 5. Classic 80s/90s JDM Car-Stereo VFD Segmented Spectrum Analyzer
-    this.renderJdmVfd(ctx, w, h, horizonY, reducedEffects, od, bd);
+    // 5. Open-sky 15-band segmented LED horizon equalizer with phosphor afterglow trails
+    this.renderHorizonEqualizer(ctx, w, horizonY, reducedEffects, od, bd, bu);
 
     // 6. BeatZ dynamic transition effects (strictly when active in BeatZ)
     if (dyn?.active) {
@@ -598,115 +612,113 @@ export class SonyReactiveBackground {
     }
   }
 
-  private renderJdmVfd(
+  private renderHorizonEqualizer(
     ctx: CanvasRenderingContext2D,
     w: number,
-    h: number,
     horizonY: number,
     reducedEffects: boolean,
     od: number,
     bd: number,
+    bu: number,
   ): void {
-    void h;
     const isNarrow = w < 640;
-    const colCount = isNarrow ? 16 : 28;
-    const padX = isNarrow ? 10 : 24;
+    const colCount = isNarrow ? 11 : EQ_BANDS;
+    const padX = isNarrow ? 10 : 20;
+    const colGap = isNarrow ? 4 : 6;
     const totalW = Math.max(120, w - padX * 2);
-    const colStride = totalW / colCount;
-    const colW = Math.max(4, Math.floor(colStride - (isNarrow ? 4 : 6)));
-    const segH = reducedEffects ? 5 : isNarrow ? 5 : 6;
-    const segGap = 2;
-    const vfdH = VFD_SEG_COUNT * (segH + segGap);
+    const colW = Math.max(6, Math.floor((totalW - colGap * (colCount - 1)) / colCount));
+    const gridW = colCount * colW + (colCount - 1) * colGap;
+    const startX = Math.floor((w - gridW) * 0.5);
+
     const baseY = Math.floor(horizonY - 2);
-    const topY = baseY - vfdH;
+    const segPitch = Math.max(4, Math.min(7, (horizonY - 16) / EQ_SLOTS));
+    const segH = Math.max(2.5, segPitch - 2);
+    const bevelPx = segH >= 3.5 ? 1 : 0;
+
+    // Color stops (normal sapphire/cerulean -> cyan -> icy white) adapted to BeatZ sections
+    const normalLow: [number, number, number] = [14, 62, 114];
+    const normalMid: [number, number, number] = [32, 154, 240];
+    const normalHigh: [number, number, number] = [82, 228, 255];
+    const normalPeak: [number, number, number] = [212, 255, 255];
+
+    const odLow: [number, number, number] = [28, 42, 132];
+    const odMid: [number, number, number] = [168, 72, 242];
+    const odHigh: [number, number, number] = [255, 92, 222];
+    const odPeak: [number, number, number] = [238, 250, 255];
+
+    const trailBase: [number, number, number] = lerpRgb([18, 92, 108], [90, 42, 128], od * 0.6);
+    const alphaScale = (reducedEffects ? 0.78 : 1.0) * (1 - bd * 0.28);
 
     ctx.save();
 
-    // Smoked translucent VFD shelf faceplate behind analyzer
-    ctx.fillStyle = 'rgba(2, 8, 16, 0.52)';
-    ctx.fillRect(padX - 6, topY - 12, totalW + 12, vfdH + 22);
-    ctx.strokeStyle = rgba([0, 245, 200], 0.16 + od * 0.12);
-    ctx.lineWidth = 1;
-    ctx.strokeRect(padX - 6, topY - 12, totalW + 12, vfdH + 22);
-
-    // Faint horizontal dB grid lines
-    const dbLines = [
-      { row: VFD_SEG_COUNT - 1, label: '0dB' },
-      { row: Math.floor(VFD_SEG_COUNT * 0.55), label: '-6dB' },
-      { row: Math.floor(VFD_SEG_COUNT * 0.2), label: '-12dB' },
-    ];
-    ctx.font = `700 ${isNarrow ? 7 : 8}px "JetBrains Mono", monospace`;
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    for (const dl of dbLines) {
-      const ly = baseY - (dl.row + 0.5) * (segH + segGap);
-      ctx.fillStyle = 'rgba(0, 245, 200, 0.08)';
-      ctx.fillRect(padX - 2, ly, totalW + 4, 1);
-      if (!isNarrow) {
-        ctx.fillStyle = 'rgba(130, 225, 215, 0.36)';
-        ctx.fillText(dl.label, padX, ly - 5);
-      }
-    }
-
-    // Active phosphor palette (subtle heat shift during BeatZ drop/overdrive)
-    const mintCol: [number, number, number] = lerpRgb([0, 245, 200], [64, 245, 255], od * 0.38);
-    const amberCol: [number, number, number] = [255, 207, 51];
-    const redCol: [number, number, number] = [255, 46, 85];
-    const vfdAlpha = 0.88 - bd * 0.26;
-
     for (let i = 0; i < colCount; i++) {
-      // Sample evenly from VFD_MAX_COLS state
-      const stateIdx = Math.min(
-        VFD_MAX_COLS - 1,
-        Math.floor((i / colCount) * VFD_MAX_COLS),
+      // Sample evenly across the 15 internal frequency bands (exact 1:1 on desktop)
+      const bandIdx = Math.min(
+        EQ_BANDS - 1,
+        colCount === EQ_BANDS ? i : Math.round((i / Math.max(1, colCount - 1)) * (EQ_BANDS - 1)),
       );
-      const level = this.vfdLevels[stateIdx];
-      const peak = this.vfdPeaks[stateIdx];
-      const activeSegs = Math.floor(level);
-      const peakRow = Math.min(VFD_SEG_COUNT - 1, Math.floor(peak));
-      const bx = Math.floor(padX + i * colStride + (colStride - colW) * 0.5);
+      const level = this.eqLevels[bandIdx];
+      const activeSlots = Math.round(level * EQ_SLOTS);
+      const rowOff = bandIdx * EQ_SLOTS;
+      const bx = startX + i * (colW + colGap);
 
-      for (let s = 0; s < VFD_SEG_COUNT; s++) {
-        const sy = Math.floor(baseY - (s + 1) * (segH + segGap) + segGap);
-        const isLit = s < activeSegs;
-        const isPeak = peak > 0.6 && s === peakRow && !isLit;
+      for (let s = 0; s < EQ_SLOTS; s++) {
+        const sy = baseY - (s + 1) * segPitch + (segPitch - segH);
+        const hFrac = s / (EQ_SLOTS - 1);
+        const isLit = s < activeSlots;
 
-        if (!isLit && !isPeak) {
-          // Unlit ghost VFD matrix
-          ctx.fillStyle = 'rgba(15, 115, 120, 0.11)';
-          ctx.fillRect(bx, sy, colW, segH);
+        if (!isLit) {
+          const glow = this.eqSegGlow[rowOff + s];
+          if (glow >= 0.04) {
+            const trailAlpha = glow * 0.48 * (0.45 + 0.55 * hFrac) * alphaScale;
+            ctx.fillStyle = rgba(trailBase, trailAlpha);
+            ctx.fillRect(bx, sy, colW, segH);
+          }
           continue;
         }
 
-        const baseColor = s >= 10 ? redCol : s >= 7 ? amberCol : mintCol;
-        ctx.fillStyle = rgba(baseColor, isPeak ? Math.min(1, vfdAlpha + 0.12) : vfdAlpha);
+        // 4-stop vertical phosphor gradient from deep sapphire base to incandescent cyan-white peak
+        const cLow = lerpRgb(normalLow, odLow, od);
+        const cMid = lerpRgb(normalMid, i % 2 === 0 ? [68, 170, 255] : odMid, od);
+        const cHigh = lerpRgb(normalHigh, i % 2 === 0 ? [96, 238, 255] : odHigh, od);
+        const cPeak = lerpRgb(normalPeak, odPeak, od);
+
+        let segCol: [number, number, number];
+        if (hFrac < 0.48) {
+          segCol = lerpRgb(cLow, cMid, hFrac / 0.48);
+        } else if (hFrac < 0.80) {
+          segCol = lerpRgb(cMid, cHigh, (hFrac - 0.48) / 0.32);
+        } else {
+          segCol = lerpRgb(cHigh, cPeak, (hFrac - 0.80) / 0.20);
+        }
+
+        // Buildup warmth rim tint on upper slats
+        if (bu > 0.08 && hFrac > 0.65) {
+          const buMix = bu * ((hFrac - 0.65) / 0.35) * 0.55;
+          segCol = lerpRgb(segCol, [255, 198, 72], buMix);
+        }
+
+        const segAlpha = (0.58 + hFrac * 0.36) * alphaScale;
+        ctx.fillStyle = rgba(segCol, segAlpha);
         ctx.fillRect(bx, sy, colW, segH);
 
-        // Bright inner fluorescent filament strip
-        if (segH >= 4) {
-          ctx.fillStyle = rgba([255, 255, 255], isPeak ? 0.55 : 0.28);
-          ctx.fillRect(bx + 1, sy + Math.floor(segH * 0.35), Math.max(1, colW - 2), 1);
+        // 3D glossy beveled LED shading: crisp dark bottom edge + bright top specular sheen
+        if (bevelPx > 0) {
+          ctx.fillStyle = `rgba(2, 8, 18, ${(0.38 * alphaScale).toFixed(3)})`;
+          ctx.fillRect(bx, sy + segH - 1, colW, 1);
+          ctx.fillStyle = `rgba(255, 255, 255, ${((0.22 + hFrac * 0.28) * alphaScale).toFixed(3)})`;
+          ctx.fillRect(bx, sy, colW, 1);
         }
       }
 
-      // Faint 3-segment mirrored smoked-glass reflection below horizonY
-      const reflMax = Math.min(3, activeSegs);
-      for (let s = 0; s < reflMax; s++) {
-        const sy = Math.floor(horizonY + 4 + s * (segH + segGap));
-        const rAlpha = (0.14 - s * 0.04) * vfdAlpha;
-        ctx.fillStyle = rgba(mintCol, rAlpha);
-        ctx.fillRect(bx, sy, colW, Math.max(2, segH - 1));
-      }
-    }
-
-    // Subtle retro frequency labels on the outer wings (unobstructed by the road)
-    if (!isNarrow) {
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      ctx.font = '700 8px "JetBrains Mono", monospace';
-      ctx.fillStyle = 'rgba(120, 235, 220, 0.42)';
-      for (const fl of FREQ_LABELS) {
-        ctx.fillText(fl.text, padX + totalW * fl.normX, baseY + 4);
+      // Subtle 3-slat mirrored horizon reflection grounding the equalizer
+      const reflAlphas = [0.10, 0.06, 0.025];
+      const reflCount = Math.min(3, activeSlots);
+      const reflCol = lerpRgb(normalLow, odMid, od * 0.45);
+      for (let s = 0; s < reflCount; s++) {
+        const sy = Math.floor(horizonY + 2 + s * segPitch);
+        ctx.fillStyle = rgba(reflCol, reflAlphas[s] * alphaScale);
+        ctx.fillRect(bx, sy, colW, Math.max(2, segH - 0.5));
       }
     }
 
