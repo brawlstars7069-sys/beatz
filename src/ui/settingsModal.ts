@@ -93,7 +93,7 @@ export class SettingsModal {
 
         <label class="setting-toggle">
           <input type="checkbox" class="reduced-checkbox" />
-          <span>Снизить тряску, вспышки и glitch</span>
+          <span>Снизить тряску, вспышки, glitch и CRT</span>
         </label>
 
         <div class="modal-actions">

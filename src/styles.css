@@ -52,22 +52,108 @@ body {
   height: 100%;
   display: block;
   touch-action: none;
+  filter: contrast(1.06) saturate(1.08);
 }
 
-/* Subtle CRT scanlines overlay */
+#app.reduced-effects #game-canvas {
+  filter: none;
+}
+
+/* Authentic CRT monitor scanlines + subtle RGB aperture-grille mask */
 .scanlines {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 2;
-  background: repeating-linear-gradient(
-    to bottom,
-    rgba(0, 0, 0, 0) 0px,
-    rgba(0, 0, 0, 0) 2px,
-    rgba(0, 0, 0, 0.14) 3px,
-    rgba(0, 0, 0, 0.14) 4px
+  z-index: 80;
+  background:
+    repeating-linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0) 0px,
+      rgba(0, 0, 0, 0) 2px,
+      rgba(0, 0, 0, 0.16) 3px,
+      rgba(0, 0, 0, 0.16) 4px
+    ),
+    repeating-linear-gradient(
+      to right,
+      rgba(255, 0, 0, 0.03) 0px,
+      rgba(0, 255, 0, 0.025) 1px,
+      rgba(0, 140, 255, 0.03) 2px,
+      rgba(0, 0, 0, 0) 3px
+    );
+  opacity: 0.56;
+}
+
+/* Curved CRT glass vignette, inner bezel shadow, sheen, and faint refresh beam */
+.crt-screen-fx {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 85;
+  overflow: hidden;
+  background: radial-gradient(
+    ellipse at 50% 48%,
+    rgba(0, 0, 0, 0) 56%,
+    rgba(0, 4, 14, 0.28) 84%,
+    rgba(0, 2, 10, 0.62) 100%
   );
-  opacity: 0.45;
+  box-shadow:
+    inset 0 0 70px rgba(0, 0, 0, 0.62),
+    inset 0 0 18px rgba(0, 0, 0, 0.55);
+}
+
+.crt-screen-fx::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 62% 38% at 22% 8%,
+    rgba(190, 225, 255, 0.055) 0%,
+    rgba(190, 225, 255, 0) 70%
+  );
+}
+
+.crt-screen-fx::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -18%;
+  height: 16%;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    rgba(160, 230, 255, 0) 0%,
+    rgba(160, 230, 255, 0.045) 50%,
+    rgba(160, 230, 255, 0) 100%
+  );
+  animation: crtRefreshSweep 7.5s linear infinite;
+}
+
+@keyframes crtRefreshSweep {
+  0% {
+    transform: translateY(0vh);
+  }
+  100% {
+    transform: translateY(138vh);
+  }
+}
+
+#app.reduced-effects .scanlines {
+  opacity: 0.22;
+}
+
+#app.reduced-effects .crt-screen-fx {
+  background: radial-gradient(
+    ellipse at 50% 48%,
+    rgba(0, 0, 0, 0) 68%,
+    rgba(0, 2, 10, 0.34) 100%
+  );
+  box-shadow: inset 0 0 36px rgba(0, 0, 0, 0.32);
+}
+
+#app.reduced-effects .crt-screen-fx::after {
+  display: none;
 }
 
 #ui-root {

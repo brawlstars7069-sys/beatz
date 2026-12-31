@@ -764,4 +764,132 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     expect(hasAltChain).toBe(true);
     expect(validateChart(chainChart).valid).toBe(true);
   });
+
+  it('detects build-up -> drop, breakdown, and keeps dynamic sections strictly in beatz mode', () => {
+    // 36s multi-section synthetic track @ 126 BPM:
+    //  0.0..3.0s: quiet intro pad
+    //  3.0..10.6s: light groove verse
+    // 10.6..14.0s: rising snare build-up
+    // 14.0..22.0s: huge drop (heavy kick/snare/chords)
+    // 22.0..27.0s: quiet breakdown (no drums, soft pad)
+    // 27.0..35.5s: final drop
+    const durSec = 36;
+    const len = Math.floor(durSec * SR);
+    const out = new Float32Array(len);
+    const bp = 60 / 126;
+    const rng = createPrng(202701);
+
+    const addKick = (t0: number, amp = 0.85) => {
+      const s = Math.floor(t0 * SR);
+      const d = Math.floor(0.24 * SR);
+      for (let i = 0; i < d && s + i < len; i++) {
+        const dt = i / SR;
+        const freq = 158 * Math.exp(-dt * 18) + 42;
+        out[s + i] += Math.sin(2 * Math.PI * freq * dt) * Math.exp(-dt * 11) * amp;
+      }
+    };
+    const addSnare = (t0: number, amp = 0.4) => {
+      const s = Math.floor(t0 * SR);
+      const d = Math.floor(0.14 * SR);
+      for (let i = 0; i < d && s + i < len; i++) {
+        const dt = i / SR;
+        const tone = Math.sin(2 * Math.PI * 210 * dt) * 0.4;
+        const noise = (rng() * 2 - 1) * 0.6;
+        out[s + i] += (tone + noise) * Math.exp(-dt * 20) * amp;
+      }
+    };
+    const addChord = (t0: number, dSec: number, freqs: number[], amp = 0.16) => {
+      const s = Math.floor(t0 * SR);
+      const d = Math.floor(dSec * SR);
+      for (let i = 0; i < d && s + i < len; i++) {
+        const dt = i / SR;
+        const env = Math.min(1, dt / 0.02) * Math.min(1, (dSec - dt) / 0.08);
+        let w = 0;
+        for (const f of freqs) w += Math.sin(2 * Math.PI * f * dt);
+        out[s + i] += (w / freqs.length) * env * amp;
+      }
+    };
+
+    // Intro pad
+    addChord(0.2, 2.7, [110, 165, 220], 0.08);
+
+    // Groove verse (3.0 .. 10.6s)
+    for (let t = 3.0; t < 10.6; t += bp) {
+      addKick(t, 0.36);
+      if (Math.round((t - 3.0) / bp) % 2 === 1) addSnare(t, 0.16);
+      addChord(t, bp * 0.7, [110, 165], 0.09);
+    }
+
+    // Build-up (10.6 .. 14.0s): rising snare roll & pitch
+    for (let t = 10.6; t < 13.7; t += bp * 0.25) {
+      const prog = (t - 10.6) / 3.4;
+      addSnare(t, 0.15 + prog * 0.22);
+      addChord(t, bp * 0.22, [220 + prog * 440], 0.08 + prog * 0.08);
+    }
+
+    // Huge Drop 1 (14.0 .. 22.0s)
+    for (let t = 14.0; t < 22.0; t += bp) {
+      const idx = Math.round((t - 14.0) / bp);
+      addKick(t, 1.0);
+      if (idx % 2 === 1) addSnare(t, 0.56);
+      addChord(t, bp * 0.85, [55, 110, 220, 330, 440], 0.55);
+      addChord(t + bp * 0.5, bp * 0.35, [110, 330, 660], 0.34);
+    }
+
+    // Quiet Breakdown (22.0 .. 27.0s)
+    addChord(22.0, 4.9, [220, 261.63, 329.63], 0.07);
+
+    // Final Drop 2 (27.0 .. 35.5s)
+    for (let t = 27.0; t < 35.5; t += bp) {
+      const idx = Math.round((t - 27.0) / bp);
+      addKick(t, 1.0);
+      if (idx % 2 === 1) addSnare(t, 0.58);
+      addChord(t, bp * 0.85, [55, 110, 220, 330, 440], 0.58);
+      addChord(t + bp * 0.5, bp * 0.35, [110, 330, 660], 0.36);
+    }
+
+    const beatzA = generateChartFromMono(out, SR, {
+      trackId: 'dyn-drop-test',
+      title: 'Dyn Drop Test',
+      difficulty: 'beatz',
+    });
+    const beatzB = generateChartFromMono(out, SR, {
+      trackId: 'dyn-drop-test',
+      title: 'Dyn Drop Test',
+      difficulty: 'beatz',
+    });
+
+    expect(beatzA).toEqual(beatzB);
+    expect(validateChart(beatzA).valid).toBe(true);
+    expect(beatzA.sections && beatzA.sections.length > 0).toBe(true);
+    expect(beatzA.transitions && beatzA.transitions.length > 0).toBe(true);
+
+    // Detects a 'drop' transition near ground-truth 14.0s (or 27.0s) with buildupStart < drop.time
+    const dropNear14 = beatzA.transitions!.find(
+      (tr) => tr.kind === 'drop' && Math.abs(tr.time - 14.0) <= 0.5,
+    );
+    expect(dropNear14).toBeDefined();
+    expect(dropNear14!.buildupStart).toBeLessThan(dropNear14!.time);
+
+    // Detects breakdown section
+    const hasBreakdown = beatzA.sections!.some((s) => s.kind === 'breakdown');
+    expect(hasBreakdown).toBe(true);
+
+    // Event density during Drop 1 (14..22s) strictly exceeds Breakdown (22..27s)
+    const dropCount = beatzA.events.filter((e) => e.time >= 14.0 && e.time < 22.0).length / 8.0;
+    const bdCount = beatzA.events.filter((e) => e.time >= 22.0 && e.time < 27.0).length / 5.0;
+    expect(dropCount).toBeGreaterThan(bdCount);
+
+    // Non-beatz modes leave dynamic sections undefined
+    for (const d of ['easy', 'normal', 'hard'] as Difficulty[]) {
+      const c = generateChartFromMono(out, SR, {
+        trackId: `dyn-non-${d}`,
+        title: `Non ${d}`,
+        difficulty: d,
+      });
+      expect(c.sections).toBeUndefined();
+      expect(c.transitions).toBeUndefined();
+      expect(validateChart(c).valid).toBe(true);
+    }
+  });
 });

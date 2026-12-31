@@ -15,7 +15,7 @@ import {
   type RoadGeometry,
 } from '../gameplay/perspective';
 import { formatKeyLabel } from '../storage/settingsStore';
-import type { Chart, JudgeFeedback } from '../types/game';
+import type { Chart, DynamicVisualState, JudgeFeedback } from '../types/game';
 
 interface HitParticle {
   x: number;
@@ -48,6 +48,7 @@ export class HighwayRenderer {
   private trauma = 0;
   private shakeTime = 0;
   private missTint = 0;
+  private dropPulse = 0;
 
   public reset(): void {
     this.laneFlash = [0, 0, 0, 0];
@@ -55,6 +56,13 @@ export class HighwayRenderer {
     this.texts = [];
     this.trauma = 0;
     this.missTint = 0;
+    this.dropPulse = 0;
+  }
+
+  public triggerDropImpact(strength: number, reducedEffects: boolean): void {
+    const s = Math.max(0.3, Math.min(1.1, strength));
+    this.trauma = Math.min(1, this.trauma + (reducedEffects ? 0 : 0.34 * s));
+    this.dropPulse = reducedEffects ? 0.2 : Math.min(1, Math.max(this.dropPulse, s));
   }
 
   public addLaneFeedback(fb: JudgeFeedback, geom: RoadGeometry, reducedEffects: boolean): void {
@@ -117,6 +125,7 @@ export class HighwayRenderer {
     this.trauma = Math.max(0, this.trauma - dt * 2.4);
     this.shakeTime += dt * 34;
     this.missTint = Math.max(0, this.missTint - dt * 1.4);
+    this.dropPulse = Math.max(0, this.dropPulse - dt * 2.8);
 
     for (let l = 0; l < LANE_COUNT; l++) {
       this.laneFlash[l] = Math.max(0, this.laneFlash[l] - dt * 4.5);
@@ -172,15 +181,24 @@ export class HighwayRenderer {
 
   public render(
     ctx: CanvasRenderingContext2D,
-    geom: RoadGeometry,
+    baseGeom: RoadGeometry,
     chart: Chart,
     judge: HitJudge,
     audioTime: number,
     heldLanes: boolean[],
     keybinds: [string, string, string, string],
     beatEnergy: number,
+    dyn?: DynamicVisualState,
   ): void {
     const approachSec = APPROACH_TIME_SEC[chart.difficulty];
+    const dynActive = Boolean(dyn?.active);
+    const secKind = dynActive ? dyn!.sectionKind : 'groove';
+
+    // Subtle horizon breathing on drop impact — NEVER moves hitLineY or hitHalfWidth!
+    const geom: RoadGeometry =
+      dynActive && this.dropPulse > 0.005
+        ? { ...baseGeom, horizonY: baseGeom.horizonY - this.dropPulse * 7 }
+        : baseGeom;
 
     // 1. Road deck surface (semi-transparent dark glass over reactive background)
     const topSpan = getRoadSpanAt(geom, 0);
@@ -195,7 +213,12 @@ export class HighwayRenderer {
     ctx.lineTo(geom.centerX + botSpan.halfWidth, botSpan.y);
     ctx.lineTo(geom.centerX - botSpan.halfWidth, botSpan.y);
     ctx.closePath();
-    ctx.fillStyle = 'rgba(7, 4, 20, 0.86)';
+    ctx.fillStyle =
+      dynActive && secKind === 'breakdown'
+        ? 'rgba(5, 6, 16, 0.90)'
+        : dynActive && secKind === 'drop'
+          ? 'rgba(12, 4, 24, 0.84)'
+          : 'rgba(6, 5, 18, 0.86)';
     ctx.fill();
 
     // Subtle colored lane press beams
@@ -214,22 +237,60 @@ export class HighwayRenderer {
     }
 
     // 2. Scrolling horizontal perspective beat bars aligned directly to tracked chart.beats
-    ctx.strokeStyle = `rgba(148, 128, 255, ${0.2 + beatEnergy * 0.24})`;
+    const barAlphaBase =
+      dynActive && secKind === 'breakdown'
+        ? 0.11
+        : dynActive && secKind === 'drop'
+          ? 0.28 + beatEnergy * 0.30
+          : 0.2 + beatEnergy * 0.24;
+    ctx.strokeStyle =
+      dynActive && secKind === 'drop'
+        ? `rgba(255, 105, 225, ${barAlphaBase.toFixed(3)})`
+        : `rgba(148, 128, 255, ${barAlphaBase.toFixed(3)})`;
     const beats = chart.beats;
+    const isHalfTime = dynActive && dyn!.tempoFeel === 0.5;
+    const isDoubleTime = dynActive && (dyn!.tempoFeel === 2 || secKind === 'drop');
+
     if (beats && beats.length > 0) {
       for (let i = 0; i < beats.length; i++) {
         const bt = beats[i];
         if (bt < audioTime - 0.15) continue;
         if (bt > audioTime + approachSec) break;
         const prog = 1 - (bt - audioTime) / approachSec;
-        if (prog < 0.02 || prog > 1.15) continue;
-        const d = projectDepth(prog);
-        const sp = getRoadSpanAt(geom, d);
-        ctx.lineWidth = prog > 0.7 ? 2 : 1;
-        ctx.beginPath();
-        ctx.moveTo(geom.centerX - sp.halfWidth, sp.y);
-        ctx.lineTo(geom.centerX + sp.halfWidth, sp.y);
-        ctx.stroke();
+        if (prog >= 0.02 && prog <= 1.15) {
+          if (!isHalfTime || i % 2 === 0) {
+            const d = projectDepth(prog);
+            const sp = getRoadSpanAt(geom, d);
+            ctx.lineWidth = prog > 0.7 ? 2 : 1;
+            ctx.beginPath();
+            ctx.moveTo(geom.centerX - sp.halfWidth, sp.y);
+            ctx.lineTo(geom.centerX + sp.halfWidth, sp.y);
+            ctx.stroke();
+          }
+        }
+
+        // Crisp translucent half-beat (8th-note) lines during double-time / drop
+        if (isDoubleTime && i + 1 < beats.length) {
+          const halfBt = (bt + beats[i + 1]) * 0.5;
+          if (halfBt >= audioTime - 0.1 && halfBt <= audioTime + approachSec) {
+            const hProg = 1 - (halfBt - audioTime) / approachSec;
+            if (hProg >= 0.02 && hProg <= 1.12) {
+              const hd = projectDepth(hProg);
+              const hsp = getRoadSpanAt(geom, hd);
+              ctx.save();
+              ctx.strokeStyle =
+                secKind === 'drop'
+                  ? 'rgba(0, 245, 255, 0.24)'
+                  : 'rgba(140, 210, 255, 0.18)';
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(geom.centerX - hsp.halfWidth, hsp.y);
+              ctx.lineTo(geom.centerX + hsp.halfWidth, hsp.y);
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
       }
     } else {
       const beatPeriod = 60 / Math.max(60, chart.bpm);
@@ -247,27 +308,70 @@ export class HighwayRenderer {
       }
     }
 
-    // 3. Lane dividers and glowing road rails
+    // 3. Lane dividers and dynamic glowing road rails
+    let outerRailColor = '#00f5ff';
+    let outerRailGlow: string | null = null;
+    if (dynActive) {
+      if (secKind === 'breakdown') {
+        outerRailColor = 'rgba(100, 165, 235, 0.55)';
+      } else if (secKind === 'buildup') {
+        outerRailColor = dyn!.buildupProgress > 0.55 ? '#ffae42' : '#ff55bb';
+        outerRailGlow = 'rgba(255, 174, 66, 0.42)';
+      } else if (secKind === 'surge') {
+        outerRailColor = '#5cf2ff';
+        outerRailGlow = 'rgba(130, 88, 255, 0.45)';
+      } else if (secKind === 'drop') {
+        outerRailColor = this.dropPulse > 0.25 ? '#ffcf33' : '#ff2bd6';
+        outerRailGlow = 'rgba(255, 43, 214, 0.52)';
+      }
+    }
+
     for (let l = 0; l <= LANE_COUNT; l++) {
       const norm = l / LANE_COUNT;
       const xTop = geom.centerX - topSpan.halfWidth + topSpan.halfWidth * 2 * norm;
       const xBot = geom.centerX - botSpan.halfWidth + botSpan.halfWidth * 2 * norm;
+      const isOuter = l === 0 || l === LANE_COUNT;
+
+      if (isOuter && outerRailGlow) {
+        ctx.beginPath();
+        ctx.moveTo(xTop, topSpan.y);
+        ctx.lineTo(xBot, botSpan.y);
+        ctx.strokeStyle = outerRailGlow;
+        ctx.lineWidth = 10 + this.dropPulse * 6;
+        ctx.stroke();
+      }
+
       ctx.beginPath();
       ctx.moveTo(xTop, topSpan.y);
       ctx.lineTo(xBot, botSpan.y);
-      const isOuter = l === 0 || l === LANE_COUNT;
-      ctx.strokeStyle = isOuter ? '#00f5ff' : 'rgba(255, 255, 255, 0.22)';
+      ctx.strokeStyle = isOuter ? outerRailColor : 'rgba(255, 255, 255, 0.22)';
       ctx.lineWidth = isOuter ? 4 : 2;
       ctx.stroke();
+
+      // Build-up charge pulse climbing up outer rails toward horizon
+      if (isOuter && dynActive && secKind === 'buildup' && dyn!.buildupProgress > 0.04) {
+        const bp = dyn!.buildupProgress;
+        const px = xBot + (xTop - xBot) * bp;
+        const py = botSpan.y + (topSpan.y - botSpan.y) * bp;
+        ctx.beginPath();
+        ctx.moveTo(xBot, botSpan.y);
+        ctx.lineTo(px, py);
+        ctx.strokeStyle = '#ffcf33';
+        ctx.lineWidth = 5;
+        ctx.stroke();
+      }
     }
 
     // 4. Horizontal Hit Line spanning the entire road width
     const hitSpan = getRoadSpanAt(geom, 1);
     const hitLeft = geom.centerX - hitSpan.halfWidth;
     const hitRight = geom.centerX + hitSpan.halfWidth;
-    const hitGlowH = 12 + beatEnergy * 8;
+    const hitGlowH = 12 + beatEnergy * 8 + (dynActive ? this.dropPulse * 10 : 0);
 
-    ctx.fillStyle = 'rgba(0, 245, 255, 0.24)';
+    ctx.fillStyle =
+      dynActive && secKind === 'drop'
+        ? `rgba(255, 43, 214, ${(0.28 + this.dropPulse * 0.22).toFixed(3)})`
+        : 'rgba(0, 245, 255, 0.24)';
     ctx.fillRect(hitLeft - 6, geom.hitLineY - hitGlowH * 0.5, hitSpan.halfWidth * 2 + 12, hitGlowH);
 
     // Per-lane hit pads
@@ -350,7 +454,63 @@ export class HighwayRenderer {
       ctx.fillText(formatKeyLabel(keybinds[l]), lx, labelY + 1);
     }
 
-    // 7. Preparation countdown (first 3.0s)
+    // 7. Non-intrusive BeatZ dynamic anticipation & status cues above road horizon
+    if (dynActive && audioTime >= GRACE_PERIOD_SEC) {
+      const cx = geom.centerX;
+      if (secKind === 'buildup' && dyn!.buildupProgress > 0.08) {
+        const bp = dyn!.buildupProgress;
+        const barW = Math.min(260, topSpan.halfWidth * 2.2);
+        const barY = geom.horizonY - 14;
+        ctx.save();
+        ctx.fillStyle = 'rgba(9, 4, 24, 0.72)';
+        ctx.fillRect(cx - barW * 0.5, barY - 4, barW, 8);
+        ctx.fillStyle = bp > 0.65 ? '#ffcf33' : '#ff2bd6';
+        ctx.fillRect(cx - (barW * bp) * 0.5, barY - 3, barW * bp, 6);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx - barW * 0.5, barY - 4, barW, 8);
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.font = `700 ${geom.isPortrait ? 9 : 10}px "Press Start 2P", monospace`;
+        ctx.fillStyle = bp > 0.65 ? '#ffcf33' : '#ff9ee8';
+        ctx.fillText(dyn!.upcomingKind === 'surge' ? 'РАЗГОН' : 'BUILD-UP', cx, barY - 7);
+        ctx.restore();
+      } else if (this.dropPulse > 0.05) {
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, this.dropPulse * 1.4);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.font = `700 ${geom.isPortrait ? 13 : 16}px "Press Start 2P", monospace`;
+        ctx.fillStyle = '#090418';
+        ctx.fillText('OVERDRIVE', cx + 2, geom.horizonY - 18);
+        ctx.fillStyle = this.dropPulse > 0.45 ? '#ffcf33' : '#ff2bd6';
+        ctx.fillText('OVERDRIVE', cx, geom.horizonY - 20);
+        ctx.restore();
+      } else if (
+        secKind === 'breakdown' &&
+        dyn!.nextNoteGapSec >= 2.5 &&
+        dyn!.timeToNextNote >= 0.25 &&
+        dyn!.timeToNextNote <= 1.8
+      ) {
+        const prog = 1 - Math.min(1, Math.max(0, (dyn!.timeToNextNote - 0.25) / 1.55));
+        const barW = Math.min(200, topSpan.halfWidth * 1.8);
+        const barY = geom.horizonY + 26;
+        ctx.save();
+        ctx.fillStyle = 'rgba(5, 8, 22, 0.72)';
+        ctx.fillRect(cx - barW * 0.5, barY - 4, barW, 8);
+        ctx.fillStyle = '#5cf2ff';
+        ctx.fillRect(cx - barW * 0.5, barY - 3, barW * prog, 6);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.font = `700 ${geom.isPortrait ? 8 : 9}px "Press Start 2P", monospace`;
+        ctx.fillStyle = '#bfe8ff';
+        ctx.fillText('ВОЗВРАТ РИТМА', cx, barY - 7);
+        ctx.restore();
+      }
+    }
+
+    // 8. Preparation countdown (first 3.0s)
     if (audioTime < GRACE_PERIOD_SEC) {
       const remain = Math.max(0, GRACE_PERIOD_SEC - audioTime);
       const countNum = Math.ceil(remain);

@@ -15,6 +15,36 @@ export interface ChartEvent {
   taps: number;
 }
 
+export type SectionKind = 'breakdown' | 'groove' | 'buildup' | 'surge' | 'drop';
+
+export interface TrackSection {
+  start: number;
+  end: number;
+  kind: SectionKind;
+  intensity: number; // 0..1
+  tempoFeel: 0.5 | 1 | 2;
+  brightness: number; // 0..1
+}
+
+export interface TrackTransition {
+  time: number;
+  kind: 'drop' | 'surge' | 'breakdown';
+  strength: number; // 0..1
+  buildupStart: number;
+}
+
+export interface DynamicVisualState {
+  active: boolean;
+  sectionKind: SectionKind;
+  intensity: number; // 0..1
+  tempoFeel: 0.5 | 1 | 2;
+  brightness: number; // 0..1
+  buildupProgress: number; // 0..1 while anticipating drop/surge
+  upcomingKind: 'drop' | 'surge' | null;
+  timeToNextNote: number;
+  nextNoteGapSec: number;
+}
+
 export interface Chart {
   trackId: string;
   title: string;
@@ -28,6 +58,9 @@ export interface Chart {
   /** Normalized macro energy curve (sampled every sampleHopSec) for background reactivity. */
   sectionEnergy: number[];
   sampleHopSec: number;
+  /** Dynamic musical structure & transitions (populated strictly for `beatz` preview mode). */
+  sections?: TrackSection[];
+  transitions?: TrackTransition[];
 }
 
 export interface Settings {

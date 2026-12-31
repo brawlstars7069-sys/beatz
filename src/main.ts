@@ -7,11 +7,12 @@ import { HitJudge } from './gameplay/hitJudge';
 import { InputManager } from './gameplay/inputManager';
 import { computeRoadGeometry, getRoadSpanAt, type RoadGeometry } from './gameplay/perspective';
 import { generateChartAsync } from './generator/chartWorkerClient';
+import { getSectionAtTime } from './generator/sectionAnalyzer';
 import { HighwayRenderer } from './render/highwayRenderer';
 import { MenuBackground } from './render/menuBackground';
 import { SonyReactiveBackground } from './render/sonyBackground';
 import { loadSettings, saveSettings } from './storage/settingsStore';
-import type { Chart, Difficulty, ScreenState, Settings } from './types/game';
+import type { Chart, Difficulty, DynamicVisualState, ScreenState, Settings } from './types/game';
 import { HudOverlay } from './ui/hudOverlay';
 import { LoadingOverlay } from './ui/loadingOverlay';
 import { MenuOverlay } from './ui/menuOverlay';
@@ -29,8 +30,10 @@ class BeatZApp {
   private loadedAudio: LoadedAudio | null = null;
   private activeChart: Chart | null = null;
   private judge: HitJudge | null = null;
+  private appEl: HTMLElement;
   private paused = false;
   private endedHandled = false;
+  private lastTriggeredTransitionIdx = -1;
 
   private audioEngine = new AudioEngine();
   private menuBg: MenuBackground;
@@ -54,6 +57,8 @@ class BeatZApp {
     this.canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
     this.ctx = this.canvas.getContext('2d')!;
     this.uiRoot = document.getElementById('ui-root')!;
+    this.appEl = document.getElementById('app')!;
+    this.appEl.classList.toggle('reduced-effects', this.settings.reducedEffects);
 
     this.audioEngine.setVolume(this.settings.volume);
     this.geom = computeRoadGeometry(this.viewportW, this.viewportH);
@@ -142,6 +147,7 @@ class BeatZApp {
     saveSettings(next);
     this.audioEngine.setVolume(next.volume);
     this.inputManager.setKeybinds(next.keybinds);
+    this.appEl.classList.toggle('reduced-effects', next.reducedEffects);
   }
 
   private openSettings(): void {
@@ -266,6 +272,7 @@ class BeatZApp {
     this.sonyBg.reset();
     this.paused = false;
     this.endedHandled = false;
+    this.lastTriggeredTransitionIdx = -1;
     this.hudOverlay.setPaused(false);
     this.hudOverlay.update(this.judge.stats, 0, chart.duration);
     this.setScreen('playing');
@@ -375,7 +382,9 @@ class BeatZApp {
         }
       }
 
-      this.sonyBg.update(dt, bands, this.settings.reducedEffects);
+      const dyn = this.computeDynamicVisualState(this.activeChart, judgedTime);
+
+      this.sonyBg.update(dt, bands, this.settings.reducedEffects, dyn);
       this.highway.update(dt);
 
       const shake = this.highway.getShakeOffset(this.settings.reducedEffects);
@@ -389,6 +398,7 @@ class BeatZApp {
         this.geom.horizonY,
         bands,
         this.settings.reducedEffects,
+        dyn,
       );
 
       const held = [0, 1, 2, 3].map((l) => this.inputManager.isLaneHeld(l));
@@ -422,11 +432,83 @@ class BeatZApp {
         held,
         this.settings.keybinds,
         beatEnergy,
+        dyn,
       );
       this.ctx.restore();
     }
 
     this.rafId = requestAnimationFrame((t) => this.loop(t));
+  }
+
+  private computeDynamicVisualState(
+    chart: Chart,
+    judgedTime: number,
+  ): DynamicVisualState | undefined {
+    if (chart.difficulty !== 'beatz' || !chart.sections || chart.sections.length === 0) {
+      return undefined;
+    }
+
+    const sec = getSectionAtTime(chart.sections, judgedTime);
+    const transitions = chart.transitions ?? [];
+
+    let buildupProgress = 0;
+    let upcomingKind: 'drop' | 'surge' | null = null;
+
+    for (let i = 0; i < transitions.length; i++) {
+      const tr = transitions[i];
+      if (tr.kind === 'drop' || tr.kind === 'surge') {
+        if (judgedTime >= tr.buildupStart && judgedTime < tr.time) {
+          const span = Math.max(0.1, tr.time - tr.buildupStart);
+          buildupProgress = Math.max(0, Math.min(1, (judgedTime - tr.buildupStart) / span));
+          upcomingKind = tr.kind;
+        }
+        if (judgedTime >= tr.time && i > this.lastTriggeredTransitionIdx) {
+          this.lastTriggeredTransitionIdx = i;
+          // Fire drop shockwave + camera punch on drop or strong surge when crossing live
+          if (
+            this.screen === 'playing' &&
+            !this.paused &&
+            judgedTime - tr.time < 0.35 &&
+            (tr.kind === 'drop' || tr.strength >= 0.65)
+          ) {
+            const impactStrength = tr.kind === 'drop' ? Math.max(0.65, tr.strength) : tr.strength * 0.65;
+            this.highway.triggerDropImpact(impactStrength, this.settings.reducedEffects);
+            this.sonyBg.triggerDropShockwave(
+              this.viewportW * 0.5,
+              this.geom.horizonY,
+              impactStrength,
+            );
+          }
+        }
+      }
+    }
+
+    // Compute gap to next note for subtle visual breakdown return indicator
+    let prevNoteEnd = 0;
+    let nextNoteTime = chart.duration;
+    const evs = chart.events;
+    for (let i = 0; i < evs.length; i++) {
+      const ev = evs[i];
+      if (ev.time <= judgedTime) {
+        const end = ev.time + ev.duration;
+        if (end > prevNoteEnd) prevNoteEnd = end;
+      } else {
+        nextNoteTime = ev.time;
+        break;
+      }
+    }
+
+    return {
+      active: true,
+      sectionKind: upcomingKind ? 'buildup' : (sec?.kind ?? 'groove'),
+      intensity: sec?.intensity ?? 0.5,
+      tempoFeel: sec?.tempoFeel ?? 1,
+      brightness: sec?.brightness ?? 0.5,
+      buildupProgress,
+      upcomingKind,
+      timeToNextNote: Math.max(0, nextNoteTime - judgedTime),
+      nextNoteGapSec: Math.max(0, nextNoteTime - prevNoteEnd),
+    };
   }
 
   public destroy(): void {

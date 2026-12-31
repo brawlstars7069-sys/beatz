@@ -4,6 +4,7 @@ import { trackBeatsDP, type BeatTrackResult } from './beatTracker';
 import { sanitizeChartEvents } from './chartValidator';
 import { analyzeAudioFeatures, timbreCosineSimilarity, type AudioFeatures } from './dsp';
 import { computeAudioFingerprint, createChartSeed, createPrng } from './prng';
+import { analyzeTrackStructure, getSectionAtTime, type TrackStructureAnalysis } from './sectionAnalyzer';
 
 export interface GenerateChartOptions {
   trackId: string;
@@ -588,6 +589,20 @@ export function generateChartFromMono(
     duration,
   );
 
+  onProgress?.({ percent: 66, stage: 'Анализ дропов, разгонов и ям...' });
+  const structure: TrackStructureAnalysis | null =
+    difficulty === 'beatz' ? analyzeTrackStructure(features, beatTrack, duration) : null;
+
+  const findTransitionImpact = (time: number): 'drop' | 'surge' | null => {
+    if (!structure) return null;
+    for (const tr of structure.transitions) {
+      if ((tr.kind === 'drop' || tr.kind === 'surge') && Math.abs(time - tr.time) <= 0.09) {
+        return tr.kind;
+      }
+    }
+    return null;
+  };
+
   onProgress?.({ percent: 72, stage: 'Поиск реальных атак и повторов звука...' });
   const fingerprint = computeAudioFingerprint(mono);
   const seed = createChartSeed(trackId, difficulty, fingerprint);
@@ -628,9 +643,12 @@ export function generateChartFromMono(
     // Anti-hiss / cymbal-wash / vocal-sibilance filter
     if (p.air > 0.55 && p.kick < 0.12 && p.mid < 0.18 && p.lead < 0.22) continue;
 
+    const sec = structure ? getSectionAtTime(structure.sections, p.time) : null;
+    const impactKind = findTransitionImpact(p.time);
+
     // Global Median + MAD floor (main tracked beats get slight tolerance)
     const isStrongBeat = p.isBeat && p.val >= profile.beatValTol && p.prominence >= profile.minProminence;
-    if (p.prominence < adaptivePromFloor && !isStrongBeat) continue;
+    if (p.prominence < adaptivePromFloor && !isStrongBeat && !impactKind) continue;
 
     // Local relative dominance (±0.65s window): drop ghost ripples in dense mixes
     let localMaxVal = p.val;
@@ -640,7 +658,20 @@ export function generateChartFromMono(
     for (let j = i + 1; j < rawPeaks.length && rawPeaks[j].time - p.time <= 0.65; j++) {
       if (rawPeaks[j].val > localMaxVal) localMaxVal = rawPeaks[j].val;
     }
-    if (p.val < localMaxVal * profile.domRatio && !(p.isBeat && p.val >= profile.beatDomTol)) continue;
+    let domRatio = profile.domRatio;
+    if (structure && sec) {
+      if (sec.kind === 'breakdown') domRatio += 0.06;
+      else if (sec.kind === 'buildup') domRatio -= 0.05;
+      else if (sec.kind === 'drop' || sec.kind === 'surge') domRatio -= 0.04;
+      domRatio = Math.max(0.20, domRatio);
+    }
+    if (p.val < localMaxVal * domRatio && !(p.isBeat && p.val >= profile.beatDomTol) && !impactKind) continue;
+
+    if (impactKind === 'drop') {
+      p.score += 1.6;
+    } else if (impactKind === 'surge') {
+      p.score += 0.6;
+    }
 
     eligiblePeaks.push(p);
   }
@@ -650,12 +681,18 @@ export function generateChartFromMono(
   const acceptedPeaks: RawOnsetPeak[] = [];
 
   for (const p of eligiblePeaks) {
+    const sec = structure ? getSectionAtTime(structure.sections, p.time) : null;
+    const effMinIoi =
+      structure && sec && (sec.kind === 'drop' || sec.kind === 'surge') && sec.tempoFeel === 2
+        ? Math.max(profile.minIoiFloor, minIoi * 0.90)
+        : minIoi;
+
     // Enforce minIoi against already accepted stronger peaks and count notes in ±1.0s window
     let tooClose = false;
     let countIn2s = 0;
     for (let j = 0; j < acceptedPeaks.length; j++) {
       const dt = Math.abs(acceptedPeaks[j].time - p.time);
-      if (dt < minIoi) {
+      if (dt < effMinIoi) {
         tooClose = true;
         break;
       }
@@ -665,9 +702,20 @@ export function generateChartFromMono(
     }
     if (tooClose) continue;
 
-    // BPM-independent 2s sliding-window NPS cap (scales smoothly with macro energy)
-    const energyFactor = Math.min(1, Math.max(0, (p.macroE - 0.15) / 0.70));
-    const targetNps = profile.npsMin + energyFactor * (profile.npsMax - profile.npsMin);
+    // BPM-independent 2s sliding-window NPS cap (scales smoothly with causal section energy in BeatZ)
+    const effE = structure
+      ? sec?.kind === 'breakdown'
+        ? structure.causalFutureE[p.frame]
+        : Math.max(p.macroE, structure.causalFutureE[p.frame])
+      : p.macroE;
+    const energyFactor = Math.min(1, Math.max(0, (effE - 0.15) / 0.70));
+    let targetNps = profile.npsMin + energyFactor * (profile.npsMax - profile.npsMin);
+    if (structure && sec) {
+      if (sec.kind === 'breakdown') targetNps = Math.max(2.4, targetNps * 0.72);
+      else if (sec.kind === 'buildup') targetNps = Math.min(9.2, targetNps * 1.08);
+      else if (sec.kind === 'surge') targetNps = Math.min(9.2, targetNps * 1.08);
+      else if (sec.kind === 'drop') targetNps = Math.min(9.2, targetNps * 1.14);
+    }
     const maxIn2s = Math.round(targetNps * 2.0);
     if (countIn2s >= maxIn2s) continue;
 
@@ -818,6 +866,15 @@ export function generateChartFromMono(
     }
 
     const p = item.peak;
+    const sec = structure ? getSectionAtTime(structure.sections, p.time) : null;
+    const impactKind = findTransitionImpact(p.time);
+    const isDropImpact = impactKind === 'drop';
+    const effE = structure
+      ? sec?.kind === 'breakdown'
+        ? structure.causalFutureE[p.frame]
+        : Math.max(p.macroE, structure.causalFutureE[p.frame])
+      : p.macroE;
+    const effMinHoldSec = structure && sec?.kind === 'breakdown' ? 0.28 : profile.minHoldSec;
     const nextItemTime = stream[i + 1]?.time ?? duration - 0.3;
     const gapToNext = nextItemTime - p.time;
     const crossBandScore =
@@ -831,6 +888,7 @@ export function generateChartFromMono(
 
     // --- PATTERN 2: Synchronized DOUBLE HOLD (both hands hold dual-band sustained chord) ---
     if (
+      !isDropImpact &&
       profile.allowHold &&
       difficulty !== 'easy' &&
       p.time - lastDoubleHoldTime >= 4.2 &&
@@ -838,7 +896,7 @@ export function generateChartFromMono(
       features.bassSustain[p.frame] >= 0.38 &&
       features.melodySustain[p.frame] >= 0.38 &&
       (p.isDownbeat || crossBandScore >= 0.54) &&
-      gapToNext >= profile.minHoldSec + 0.14
+      gapToNext >= effMinHoldSec + 0.14
     ) {
       const maxWin = Math.min(1.8, profile.maxHoldSec, gapToNext - 0.12);
       const dBass = measureHoldSpan(features.bassSustain, p.frame, maxWin, 0.56);
@@ -919,34 +977,51 @@ export function generateChartFromMono(
       }
     }
 
-    // --- MULTI chord tile (heavy cross-band downbeats / chorus impacts) ---
+    // --- MULTI chord tile (heavy cross-band downbeats / chorus impacts / exact drop impact) ---
     const hasChordAir = prevGap >= profile.multiAir && gapToNext >= profile.multiAir;
-
-    if (
-      profile.maxMultiLanes >= 2 &&
+    const forceDropChord =
+      isDropImpact &&
       hasChordAir &&
+      p.val >= 0.42 &&
+      crossBandScore >= 0.40;
+    const regularMultiOk =
       p.time - lastMultiTime >= profile.multiCooldown &&
       crossBandScore >= profile.multiThreshold &&
-      p.macroE >= profile.multiMinEnergy &&
-      (p.isDownbeat || (p.isBeat && p.val > 0.78))
-    ) {
+      effE >= profile.multiMinEnergy &&
+      (p.isDownbeat || (p.isBeat && p.val > 0.78));
+
+    if (profile.maxMultiLanes >= 2 && hasChordAir && (forceDropChord || regularMultiOk)) {
       let laneCount = 2;
-      const allowThree =
-        p.macroE > profile.multiThreeEnergy &&
-        crossBandScore > profile.multiThreeCross &&
-        p.isDownbeat;
-      if (profile.maxMultiLanes >= 3 && allowThree) {
-        laneCount = 3;
-      }
-      const allowFour =
-        p.macroE >= profile.multiFourEnergy &&
-        p.val >= profile.multiFourVal &&
-        p.isDownbeat &&
-        p.time - lastMultiTime >= profile.multiFourCooldown &&
-        prevGap >= profile.multiFourAir &&
-        gapToNext >= profile.multiFourAir;
-      if (profile.maxMultiLanes >= 4 && allowFour) {
-        laneCount = 4;
+      if (forceDropChord) {
+        if (
+          profile.maxMultiLanes >= 4 &&
+          effE >= 0.72 &&
+          p.val >= 0.76 &&
+          prevGap >= profile.multiFourAir &&
+          gapToNext >= profile.multiFourAir
+        ) {
+          laneCount = 4;
+        } else if (profile.maxMultiLanes >= 3 && effE >= 0.56 && crossBandScore >= 0.50) {
+          laneCount = 3;
+        }
+      } else {
+        const allowThree =
+          effE > profile.multiThreeEnergy &&
+          crossBandScore > profile.multiThreeCross &&
+          p.isDownbeat;
+        if (profile.maxMultiLanes >= 3 && allowThree) {
+          laneCount = 3;
+        }
+        const allowFour =
+          effE >= profile.multiFourEnergy &&
+          p.val >= profile.multiFourVal &&
+          p.isDownbeat &&
+          p.time - lastMultiTime >= profile.multiFourCooldown &&
+          prevGap >= profile.multiFourAir &&
+          gapToNext >= profile.multiFourAir;
+        if (profile.maxMultiLanes >= 4 && allowFour) {
+          laneCount = 4;
+        }
       }
 
       const chordLanes = new Set<number>();
@@ -984,7 +1059,7 @@ export function generateChartFromMono(
     const holdCooldown = difficulty === 'easy' ? 0.9 : 0.60;
     if (profile.allowHold && p.flatness < 0.56 && p.time - lastHoldTime >= holdCooldown) {
       // A) Clean single hold when gap to next note fits naturally
-      if (gapToNext >= profile.minHoldSec + 0.14) {
+      if (gapToNext >= effMinHoldSec + 0.14) {
         const peakS = combinedSustainAt(p.frame);
         if (peakS >= 0.18) {
           // Reserve room for crisp handoff if next note could chain into another hold
@@ -998,10 +1073,10 @@ export function generateChartFromMono(
           }
           let holdDur = Math.min((holdEndFrame - p.frame) * features.hopSec, maxHoldWindow);
 
-          if (holdDur >= profile.minHoldSec) {
+          if (holdDur >= effMinHoldSec) {
             const halfBeat = beatTrack.beatPeriod / 2;
             const snappedDur = Math.round(holdDur / halfBeat) * halfBeat;
-            if (snappedDur >= profile.minHoldSec && snappedDur <= maxHoldWindow) {
+            if (snappedDur >= effMinHoldSec && snappedDur <= maxHoldWindow) {
               holdDur = snappedDur;
             }
             const lane =
@@ -1175,5 +1250,6 @@ export function generateChartFromMono(
     events,
     sectionEnergy: energyTrack.values,
     sampleHopSec: energyTrack.hopSec,
+    ...(structure ? { sections: structure.sections, transitions: structure.transitions } : {}),
   };
 }

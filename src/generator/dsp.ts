@@ -33,6 +33,8 @@ export interface AudioFeatures {
   beatEnv: Float32Array;
   /** Smooth macro energy curve (2.5s window, normalized [0..1]). */
   macroEnergy: Float32Array;
+  /** Fast causal RMS envelope (~180ms window, normalized [0..1.2]) for crisp drop detection. */
+  shortRms: Float32Array;
   /** Normalized melodic contour across 200-3500 Hz [0..1]. */
   centroid: Float32Array;
   /** Spectral flatness [0..1] (0 = tonal/sustained, 1 = noise/percussive). */
@@ -532,6 +534,11 @@ export function analyzeAudioFeatures(
   const macroEnergy = movingAverage(rawRms, macroHalfWin);
   normalizeByPercentile(macroEnergy, 0.92, 1.0);
 
+  // Fast ~180ms RMS envelope for causal drop & breakdown detection
+  const shortHalfWin = Math.max(2, Math.round(0.09 / hopSec));
+  const shortRms = movingAverage(rawRms, shortHalfWin);
+  normalizeByPercentile(shortRms, 0.96, 1.2);
+
   // Smooth sustain energy over ~90ms
   const sustainHalfWin = Math.max(1, Math.round(0.045 / hopSec));
   const sustainEnergy = movingAverage(sustainRaw, sustainHalfWin);
@@ -561,6 +568,7 @@ export function analyzeAudioFeatures(
     onsetEnv,
     beatEnv,
     macroEnergy,
+    shortRms,
     centroid,
     flatness,
     sustainEnergy,
