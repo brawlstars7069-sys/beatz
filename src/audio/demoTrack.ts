@@ -2,10 +2,10 @@ import { createPrng } from '../generator/prng';
 import type { LoadedAudio } from './audioLoader';
 
 const DEMO_SAMPLE_RATE = 44100;
-const DEMO_BPM = 128;
-const BEAT = 60 / DEMO_BPM; // 0.46875 s
-const DEMO_DURATION_SEC = 64.0;
-const DEMO_TITLE = 'NEON OVERDRIVE (Demo 128 BPM)';
+const DEMO_BPM = 126;
+const BEAT = 60 / DEMO_BPM; // ~0.47619 s
+const DEMO_DURATION_SEC = 60.0;
+const DEMO_TITLE = 'MIDNIGHT CIRCUIT (Demo 126 BPM)';
 
 function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -22,58 +22,107 @@ function createNoiseBuffer(ctx: BaseAudioContext, seed: number, seconds: number)
   return buffer;
 }
 
-function scheduleKick(ctx: BaseAudioContext, dest: AudioNode, time: number, gainPeak = 0.68): void {
+/**
+ * Punchy synthwave kick with tight sub drop and subtle click transient.
+ */
+function scheduleKick(ctx: BaseAudioContext, dest: AudioNode, time: number, level = 0.85): void {
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.type = 'sine';
-  osc.frequency.setValueAtTime(148, time);
-  osc.frequency.exponentialRampToValueAtTime(42, time + 0.14);
+  osc.frequency.setValueAtTime(165, time);
+  osc.frequency.exponentialRampToValueAtTime(52, time + 0.09);
+  osc.frequency.exponentialRampToValueAtTime(36, time + 0.28);
 
   gain.gain.setValueAtTime(0.0001, time);
-  gain.gain.linearRampToValueAtTime(gainPeak, time + 0.004);
-  gain.gain.exponentialRampToValueAtTime(0.001, time + 0.24);
+  gain.gain.linearRampToValueAtTime(level, time + 0.004);
+  gain.gain.exponentialRampToValueAtTime(0.001, time + 0.30);
 
   osc.connect(gain);
   gain.connect(dest);
   osc.start(time);
-  osc.stop(time + 0.26);
+  osc.stop(time + 0.32);
+
+  // Subtle click beater transient for crisp beat detection & punch
+  const click = ctx.createOscillator();
+  const cg = ctx.createGain();
+  click.type = 'triangle';
+  click.frequency.setValueAtTime(820, time);
+  click.frequency.exponentialRampToValueAtTime(180, time + 0.015);
+  cg.gain.setValueAtTime(level * 0.28, time);
+  cg.gain.exponentialRampToValueAtTime(0.001, time + 0.018);
+  click.connect(cg);
+  cg.connect(dest);
+  click.start(time);
+  click.stop(time + 0.022);
 }
 
+/**
+ * Layered gated synthwave snare + crisp clap burst.
+ */
 function scheduleSnare(
   ctx: BaseAudioContext,
   dest: AudioNode,
   noiseBuffer: AudioBuffer,
   time: number,
-  gainPeak = 0.34,
+  level = 0.42,
+  decay = 0.17,
 ): void {
-  // Crisp filtered noise burst
+  // Gated noise tail
   const noise = ctx.createBufferSource();
   noise.buffer = noiseBuffer;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'bandpass';
-  filter.frequency.setValueAtTime(1900, time);
-  filter.Q.setValueAtTime(1.1, time);
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(2150, time);
+  bp.Q.setValueAtTime(0.95, time);
   const ng = ctx.createGain();
-  ng.gain.setValueAtTime(gainPeak, time);
-  ng.gain.exponentialRampToValueAtTime(0.001, time + 0.14);
-  noise.connect(filter);
-  filter.connect(ng);
+  ng.gain.setValueAtTime(0.0001, time);
+  ng.gain.linearRampToValueAtTime(level, time + 0.004);
+  ng.gain.setValueAtTime(level * 0.72, time + decay * 0.4);
+  ng.gain.exponentialRampToValueAtTime(0.001, time + decay);
+  noise.connect(bp);
+  bp.connect(ng);
   ng.connect(dest);
   noise.start(time);
-  noise.stop(time + 0.16);
+  noise.stop(time + decay + 0.02);
 
-  // Short punchy body
-  const osc = ctx.createOscillator();
-  osc.type = 'triangle';
-  osc.frequency.setValueAtTime(210, time);
-  osc.frequency.exponentialRampToValueAtTime(105, time + 0.08);
-  const og = ctx.createGain();
-  og.gain.setValueAtTime(gainPeak * 0.65, time);
-  og.gain.exponentialRampToValueAtTime(0.001, time + 0.09);
-  osc.connect(og);
-  og.connect(dest);
-  osc.start(time);
-  osc.stop(time + 0.1);
+  // Warm punchy snare body
+  const body = ctx.createOscillator();
+  body.type = 'triangle';
+  body.frequency.setValueAtTime(220, time);
+  body.frequency.exponentialRampToValueAtTime(118, time + 0.085);
+  const bg = ctx.createGain();
+  bg.gain.setValueAtTime(level * 0.72, time);
+  bg.gain.exponentialRampToValueAtTime(0.001, time + 0.095);
+  body.connect(bg);
+  bg.connect(dest);
+  body.start(time);
+  body.stop(time + 0.11);
+}
+
+function scheduleClap(
+  ctx: BaseAudioContext,
+  dest: AudioNode,
+  noiseBuffer: AudioBuffer,
+  time: number,
+  level = 0.24,
+): void {
+  for (let burst = 0; burst < 2; burst++) {
+    const t = time + burst * 0.011;
+    const n = ctx.createBufferSource();
+    n.buffer = noiseBuffer;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1450 + burst * 400, t);
+    bp.Q.setValueAtTime(1.6, t);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(level, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    n.connect(bp);
+    bp.connect(g);
+    g.connect(dest);
+    n.start(t);
+    n.stop(t + 0.1);
+  }
 }
 
 function scheduleHat(
@@ -81,274 +130,444 @@ function scheduleHat(
   dest: AudioNode,
   noiseBuffer: AudioBuffer,
   time: number,
-  gainPeak = 0.12,
+  level = 0.1,
   decay = 0.045,
 ): void {
-  const noise = ctx.createBufferSource();
-  noise.buffer = noiseBuffer;
+  const n = ctx.createBufferSource();
+  n.buffer = noiseBuffer;
   const hp = ctx.createBiquadFilter();
   hp.type = 'highpass';
-  hp.frequency.setValueAtTime(7500, time);
+  hp.frequency.setValueAtTime(7800, time);
   const g = ctx.createGain();
-  g.gain.setValueAtTime(gainPeak, time);
+  g.gain.setValueAtTime(level, time);
   g.gain.exponentialRampToValueAtTime(0.001, time + decay);
-  noise.connect(hp);
+  n.connect(hp);
   hp.connect(g);
   g.connect(dest);
-  noise.start(time);
-  noise.stop(time + decay + 0.02);
+  n.start(time);
+  n.stop(time + decay + 0.02);
 }
 
-function scheduleTone(
+function scheduleRimTick(ctx: BaseAudioContext, dest: AudioNode, time: number, level = 0.18): void {
+  const osc = ctx.createOscillator();
+  const g = ctx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(920, time);
+  osc.frequency.exponentialRampToValueAtTime(340, time + 0.025);
+  g.gain.setValueAtTime(level, time);
+  g.gain.exponentialRampToValueAtTime(0.001, time + 0.032);
+  osc.connect(g);
+  g.connect(dest);
+  osc.start(time);
+  osc.stop(time + 0.04);
+}
+
+/**
+ * Warm detuned stereo-like synth voice with resonant low-pass filter envelope.
+ */
+function scheduleSynth(
   ctx: BaseAudioContext,
   dest: AudioNode,
   time: number,
   duration: number,
   midi: number,
-  type: OscillatorType,
-  gainPeak: number,
-  filterFreq = 4500,
+  level: number,
+  opts: {
+    type?: OscillatorType;
+    detuneCents?: number;
+    cutoffStart?: number;
+    cutoffEnd?: number;
+    attack?: number;
+    release?: number;
+    q?: number;
+  } = {},
 ): void {
-  const osc = ctx.createOscillator();
+  const type = opts.type ?? 'sawtooth';
+  const detune = opts.detuneCents ?? 8;
+  const cut0 = opts.cutoffStart ?? 3200;
+  const cut1 = opts.cutoffEnd ?? 1100;
+  const attack = opts.attack ?? 0.01;
+  const release = Math.min(opts.release ?? 0.08, duration * 0.4);
+  const freq = midiToFreq(midi);
+
   const filter = ctx.createBiquadFilter();
-  const g = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(midiToFreq(midi), time);
-
   filter.type = 'lowpass';
-  filter.frequency.setValueAtTime(filterFreq, time);
+  filter.Q.setValueAtTime(opts.q ?? 1.6, time);
+  filter.frequency.setValueAtTime(cut0, time);
+  filter.frequency.exponentialRampToValueAtTime(Math.max(120, cut1), time + duration);
 
-  const attack = 0.008;
-  const release = Math.min(0.08, duration * 0.35);
-  g.gain.setValueAtTime(0.0001, time);
-  g.gain.linearRampToValueAtTime(gainPeak, time + attack);
-  g.gain.setValueAtTime(gainPeak * 0.85, Math.max(time + attack, time + duration - release));
-  g.gain.exponentialRampToValueAtTime(0.001, time + duration);
+  const env = ctx.createGain();
+  env.gain.setValueAtTime(0.0001, time);
+  env.gain.linearRampToValueAtTime(level, time + attack);
+  env.gain.setValueAtTime(level * 0.85, Math.max(time + attack, time + duration - release));
+  env.gain.exponentialRampToValueAtTime(0.001, time + duration);
 
-  osc.connect(filter);
-  filter.connect(g);
-  g.connect(dest);
-  osc.start(time);
-  osc.stop(time + duration + 0.02);
-}
-
-function scheduleChordImpact(
-  ctx: BaseAudioContext,
-  dest: AudioNode,
-  time: number,
-  midis: number[],
-  duration: number,
-  gainPeak: number,
-): void {
-  for (const m of midis) {
-    scheduleTone(ctx, dest, time, duration, m, 'sawtooth', gainPeak / midis.length, 3200);
+  for (const offset of detune > 0 ? [-detune, detune] : [0]) {
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, time);
+    osc.detune.setValueAtTime(offset, time);
+    osc.connect(filter);
+    osc.start(time);
+    osc.stop(time + duration + 0.03);
   }
+
+  filter.connect(env);
+  env.connect(dest);
 }
 
 /**
- * Generates a deterministic 64-second 128 BPM 8-bit chiptune / synthwave demo track.
- * Structured into Intro (0-3s), Verse 1, Build-Up Roll, Chorus Drop, Breakdown Pad, Final Drop.
+ * Generates a rich, cleanly mixed 60-second 126 BPM Synthwave / Neon Chiptune track
+ * with sidechain-pumped bass/pads, filtered detuned leads, punchy gated drums,
+ * clear verse / build-up / chorus drop / breakdown / final drop dynamics.
  */
 export async function generateDemoTrack(): Promise<LoadedAudio> {
   const totalSamples = Math.floor(DEMO_SAMPLE_RATE * DEMO_DURATION_SEC);
   const offline = new OfflineAudioContext(2, totalSamples, DEMO_SAMPLE_RATE);
 
   const master = offline.createGain();
-  master.gain.setValueAtTime(0.82, 0);
+  master.gain.setValueAtTime(0.86, 0);
+  // Smooth outro fade
+  master.gain.setValueAtTime(0.86, 56.5);
+  master.gain.linearRampToValueAtTime(0.001, 59.6);
 
-  // Soft compressor to keep drops punchy without clipping
   const comp = offline.createDynamicsCompressor();
-  comp.threshold.setValueAtTime(-12, 0);
-  comp.knee.setValueAtTime(8, 0);
-  comp.ratio.setValueAtTime(4, 0);
-  comp.attack.setValueAtTime(0.005, 0);
-  comp.release.setValueAtTime(0.12, 0);
+  comp.threshold.setValueAtTime(-14, 0);
+  comp.knee.setValueAtTime(10, 0);
+  comp.ratio.setValueAtTime(4.5, 0);
+  comp.attack.setValueAtTime(0.006, 0);
+  comp.release.setValueAtTime(0.11, 0);
 
+  // Sidechain-pumped bus for bass and warm pads (keeps kick punchy & zero mud!)
+  const scBus = offline.createGain();
+  scBus.gain.setValueAtTime(1.0, 0);
+
+  // Subtle stereo ping-pong delay-like ambience for lead
+  const delay = offline.createDelay(0.6);
+  delay.delayTime.setValueAtTime(BEAT * 0.75, 0); // dotted-8th shimmer
+  const delayFb = offline.createGain();
+  delayFb.gain.setValueAtTime(0.24, 0);
+  const delayFilter = offline.createBiquadFilter();
+  delayFilter.type = 'lowpass';
+  delayFilter.frequency.setValueAtTime(2200, 0);
+  const delayWet = offline.createGain();
+  delayWet.gain.setValueAtTime(0.22, 0);
+
+  delay.connect(delayFilter);
+  delayFilter.connect(delayFb);
+  delayFb.connect(delay);
+  delayFilter.connect(delayWet);
+  delayWet.connect(master);
+
+  const leadBus = offline.createGain();
+  leadBus.gain.setValueAtTime(0.9, 0);
+  leadBus.connect(master);
+  leadBus.connect(delay);
+
+  scBus.connect(master);
   master.connect(comp);
   comp.connect(offline.destination);
 
-  // Fade out tail cleanly between 61.5s and 63.8s
-  master.gain.setValueAtTime(0.82, 61.5);
-  master.gain.linearRampToValueAtTime(0.001, 63.8);
+  const noiseBuffer = createNoiseBuffer(offline, 0x2026c0de, 0.35);
 
-  const noiseBuffer = createNoiseBuffer(offline, 0xbea72026, 0.35);
-
-  // Chord progression in A minor (Am - F - C - G)
-  const bassRoots = [45, 41, 48, 43];
-  const padChords = [
-    [57, 60, 64], // Am
-    [53, 57, 60], // F
-    [60, 64, 67], // C
-    [55, 59, 62], // G
+  // Lush synthwave progression: Am7 - Fmaj7 - Cmaj7 - G6
+  const bassRoots = [33, 29, 36, 31]; // A1, F1, C2, G1
+  const chords: number[][] = [
+    [57, 60, 64, 67], // Am7
+    [53, 57, 60, 64], // Fmaj7
+    [60, 64, 67, 71], // Cmaj7
+    [55, 59, 62, 64], // G6
   ];
 
-  // Lead melody motifs (8th-note steps within a 4-bar phrase)
-  const verseMelody: Array<{ step: number; midi: number; dur: number }> = [
-    { step: 0, midi: 69, dur: 0.9 },
-    { step: 2, midi: 72, dur: 0.9 },
-    { step: 4, midi: 76, dur: 1.8 },
-    { step: 8, midi: 74, dur: 0.9 },
-    { step: 10, midi: 72, dur: 0.9 },
-    { step: 12, midi: 69, dur: 2.2 },
-    { step: 16, midi: 65, dur: 0.9 },
-    { step: 18, midi: 69, dur: 0.9 },
-    { step: 20, midi: 72, dur: 1.8 },
-    { step: 24, midi: 76, dur: 0.9 },
-    { step: 26, midi: 74, dur: 0.9 },
-    { step: 28, midi: 72, dur: 1.2 },
-    { step: 30, midi: 71, dur: 0.9 },
+  // Memorable catchy verse & chorus lead hooks (in 8th-note steps over 4 bars = 32 steps)
+  const verseLead: Array<{ s: number; m: number; d: number }> = [
+    { s: 0, m: 69, d: 1.4 },
+    { s: 2, m: 72, d: 0.9 },
+    { s: 3, m: 76, d: 2.2 },
+    { s: 6, m: 74, d: 0.9 },
+    { s: 7, m: 72, d: 0.9 },
+    { s: 8, m: 69, d: 2.5 },
+    { s: 12, m: 67, d: 1.4 },
+    { s: 14, m: 69, d: 1.4 },
+    { s: 16, m: 72, d: 1.8 },
+    { s: 19, m: 74, d: 0.9 },
+    { s: 20, m: 76, d: 2.4 },
+    { s: 24, m: 74, d: 1.4 },
+    { s: 26, m: 72, d: 1.4 },
+    { s: 28, m: 71, d: 2.8 },
   ];
 
-  const dropMelody: Array<{ step: number; midi: number; dur: number }> = [
-    { step: 0, midi: 76, dur: 0.45 },
-    { step: 1, midi: 79, dur: 0.45 },
-    { step: 2, midi: 81, dur: 0.85 },
-    { step: 4, midi: 76, dur: 0.45 },
-    { step: 5, midi: 74, dur: 0.45 },
-    { step: 6, midi: 72, dur: 0.85 },
-    { step: 8, midi: 77, dur: 0.45 },
-    { step: 9, midi: 79, dur: 0.45 },
-    { step: 10, midi: 81, dur: 0.85 },
-    { step: 12, midi: 84, dur: 1.2 },
-    { step: 15, midi: 81, dur: 0.45 },
-    { step: 16, midi: 79, dur: 0.45 },
-    { step: 17, midi: 76, dur: 0.45 },
-    { step: 18, midi: 79, dur: 0.85 },
-    { step: 20, midi: 72, dur: 0.45 },
-    { step: 21, midi: 74, dur: 0.45 },
-    { step: 22, midi: 76, dur: 0.85 },
-    { step: 24, midi: 79, dur: 0.45 },
-    { step: 25, midi: 77, dur: 0.45 },
-    { step: 26, midi: 74, dur: 0.45 },
-    { step: 27, midi: 71, dur: 0.45 },
-    { step: 28, midi: 69, dur: 1.8 },
+  const chorusLead: Array<{ s: number; m: number; d: number }> = [
+    { s: 0, m: 76, d: 0.9 },
+    { s: 1, m: 79, d: 0.9 },
+    { s: 2, m: 81, d: 1.6 },
+    { s: 4, m: 79, d: 0.9 },
+    { s: 5, m: 76, d: 0.9 },
+    { s: 6, m: 72, d: 1.6 },
+    { s: 8, m: 77, d: 0.9 },
+    { s: 9, m: 79, d: 0.9 },
+    { s: 10, m: 81, d: 1.6 },
+    { s: 12, m: 84, d: 2.2 },
+    { s: 15, m: 81, d: 0.8 },
+    { s: 16, m: 79, d: 0.9 },
+    { s: 17, m: 76, d: 0.9 },
+    { s: 18, m: 79, d: 1.6 },
+    { s: 20, m: 83, d: 1.6 },
+    { s: 22, m: 81, d: 1.6 },
+    { s: 24, m: 79, d: 0.9 },
+    { s: 25, m: 76, d: 0.9 },
+    { s: 26, m: 74, d: 1.6 },
+    { s: 28, m: 71, d: 2.8 },
   ];
 
-  // Phase offset: start beat 1 slightly after 0s for realistic intro alignment
-  const startOffset = 0.18;
-  const totalBeats = Math.floor((DEMO_DURATION_SEC - startOffset) / BEAT);
+  // Start beat 1 cleanly at 3.0s after intro count-in
+  const beatStart = 3.0;
+  // Sidechain helper ducking bass & pads on every kick
+  const duckSidechain = (t: number, depth = 0.25) => {
+    scBus.gain.cancelScheduledValues(t);
+    scBus.gain.setValueAtTime(depth, t);
+    scBus.gain.exponentialRampToValueAtTime(1.0, t + BEAT * 0.62);
+  };
 
-  // --- Intro count-in (0.18s .. 3.0s) ---
-  for (let b = 0; b < 6; b++) {
-    const t = startOffset + b * BEAT;
-    scheduleHat(offline, master, noiseBuffer, t, 0.09, 0.04);
-    scheduleTone(offline, master, t, BEAT * 0.45, 57 + b * 3, 'triangle', 0.12, 2200);
+  // --- Intro (0.14s .. 3.0s): Atmospheric pad + 4-beat countdown rim/hat ticks ---
+  for (const m of chords[0]) {
+    scheduleSynth(offline, scBus, 0.2, 2.8, m, 0.06, {
+      type: 'sawtooth',
+      cutoffStart: 500,
+      cutoffEnd: 1800,
+      attack: 0.9,
+      release: 0.4,
+      detuneCents: 10,
+    });
+  }
+  for (let i = 4; i >= 1; i--) {
+    const t = beatStart - i * BEAT;
+    if (t >= 0.05) {
+      scheduleRimTick(offline, master, t, i === 1 ? 0.26 : 0.16);
+      scheduleHat(offline, master, noiseBuffer, t, 0.06, 0.04);
+    }
   }
 
-  for (let b = 0; b < totalBeats; b++) {
-    const t = startOffset + b * BEAT;
-    if (t < 3.0 || t > 62.5) continue;
+  // --- Main Beat Arrangement (3.0s .. 58.0s) ---
+  const totalBeats = Math.floor((58.0 - beatStart) / BEAT);
 
+  for (let b = 0; b < totalBeats; b++) {
+    const t = beatStart + b * BEAT;
     const bar = Math.floor(b / 4);
     const beatInBar = b % 4;
     const chordIdx = bar % 4;
     const root = bassRoots[chordIdx];
-    const chord = padChords[chordIdx];
+    const chord = chords[chordIdx];
 
-    // Section map by timestamp
-    if (t < 18.0) {
-      // VERSE 1: Punchy kick/snare + bassline + clear melody & occasional sustained holds
-      scheduleKick(offline, master, t, beatInBar % 2 === 0 ? 0.62 : 0.44);
+    if (bar < 8) {
+      // VERSE 1 (Bars 0..7): Groovy driving kick/snare + warm sidechain bass + gentle arp
+      scheduleKick(offline, master, t, beatInBar === 0 ? 0.88 : 0.72);
+      duckSidechain(t, 0.28);
       if (beatInBar === 1 || beatInBar === 3) {
-        scheduleSnare(offline, master, noiseBuffer, t, 0.3);
+        scheduleSnare(offline, master, noiseBuffer, t, 0.36, 0.15);
       }
-      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.11, 0.04);
-      scheduleTone(offline, master, t, BEAT * 0.88, root, 'square', 0.14, 950);
+      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.11, 0.05);
+
+      // Driving 8th-note synthwave bassline
+      scheduleSynth(offline, scBus, t, BEAT * 0.46, root, 0.22, {
+        type: 'sawtooth',
+        cutoffStart: 620,
+        cutoffEnd: 260,
+        detuneCents: 5,
+      });
+      scheduleSynth(offline, scBus, t + BEAT * 0.5, BEAT * 0.44, root + (beatInBar === 3 ? 12 : 0), 0.18, {
+        type: 'sawtooth',
+        cutoffStart: 780,
+        cutoffEnd: 300,
+        detuneCents: 5,
+      });
 
       if (beatInBar === 0) {
-        // Long sustained pad note (helps generate hold tiles cleanly)
-        scheduleChordImpact(offline, master, t, chord, BEAT * 2.1, 0.14);
+        for (const m of chord) {
+          scheduleSynth(offline, scBus, t, BEAT * 3.85, m, 0.055, {
+            type: 'triangle',
+            cutoffStart: 1200,
+            cutoffEnd: 700,
+            attack: 0.08,
+            release: 0.35,
+            detuneCents: 9,
+          });
+        }
       }
-    } else if (t < 24.0) {
-      // BUILD-UP: Accelerating snare/hat roll (triggers combo tiles on Normal/Hard)
-      const progress = (t - 18.0) / 6.0;
-      const rollDiv = progress > 0.55 ? 4 : 2;
-      scheduleKick(offline, master, t, 0.52);
-      for (let s = 0; s < rollDiv; s++) {
-        const rt = t + (s / rollDiv) * BEAT;
-        scheduleSnare(offline, master, noiseBuffer, rt, 0.18 + progress * 0.22);
-        scheduleHat(offline, master, noiseBuffer, rt, 0.08 + progress * 0.08, 0.03);
+    } else if (bar < 10) {
+      // BUILD-UP (Bars 8..9): Rising snare roll + ascending sweep
+      const prog = ((bar - 8) * 4 + beatInBar) / 8;
+      const div = prog >= 0.5 ? 4 : 2;
+      scheduleKick(offline, master, t, 0.65);
+      for (let s = 0; s < div; s++) {
+        const rt = t + (s / div) * BEAT;
+        scheduleSnare(offline, master, noiseBuffer, rt, 0.18 + prog * 0.28, 0.11);
+        scheduleHat(offline, master, noiseBuffer, rt, 0.07 + prog * 0.09, 0.035);
       }
-      const riseMidi = 57 + Math.floor(progress * 24);
-      scheduleTone(offline, master, t, BEAT * 0.85, riseMidi, 'sawtooth', 0.13 + progress * 0.1, 1200 + progress * 4800);
-    } else if (t < 42.0) {
-      // CHORUS / DROP: Full layered power (multi accents, holds, fast melody)
-      scheduleKick(offline, master, t, beatInBar === 0 ? 0.78 : 0.64);
+      scheduleSynth(offline, scBus, t, BEAT * 0.9, 45 + Math.floor(prog * 24), 0.16 + prog * 0.08, {
+        type: 'sawtooth',
+        cutoffStart: 800 + prog * 3600,
+        cutoffEnd: 1200 + prog * 4200,
+        detuneCents: 12,
+      });
+    } else if (bar < 18) {
+      // CHORUS DROP (Bars 10..17): Huge energy, punchy layered drums, shimmering chords
+      scheduleKick(offline, master, t, beatInBar === 0 ? 0.95 : 0.82);
+      duckSidechain(t, 0.18);
       if (beatInBar === 1 || beatInBar === 3) {
-        scheduleSnare(offline, master, noiseBuffer, t, 0.42);
+        scheduleSnare(offline, master, noiseBuffer, t, 0.44, 0.19);
+        scheduleClap(offline, master, noiseBuffer, t, 0.22);
       }
-      scheduleHat(offline, master, noiseBuffer, t, 0.13, 0.05);
-      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.15, 0.045);
+      scheduleHat(offline, master, noiseBuffer, t, 0.08, 0.035);
+      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.14, 0.075);
 
-      // Driving octave bass
-      scheduleTone(offline, master, t, BEAT * 0.45, root, 'sawtooth', 0.22, 1300);
-      scheduleTone(offline, master, t + BEAT * 0.5, BEAT * 0.42, root + 12, 'square', 0.16, 1500);
+      // Octave driving bass
+      scheduleSynth(offline, scBus, t, BEAT * 0.44, root, 0.27, {
+        type: 'sawtooth',
+        cutoffStart: 1200,
+        cutoffEnd: 340,
+        detuneCents: 6,
+      });
+      scheduleSynth(offline, scBus, t + BEAT * 0.5, BEAT * 0.42, root + 12, 0.20, {
+        type: 'sawtooth',
+        cutoffStart: 1600,
+        cutoffEnd: 460,
+        detuneCents: 6,
+      });
 
+      // Downbeat crash & wide chord stab
       if (beatInBar === 0) {
-        scheduleChordImpact(offline, master, t, chord.map((n) => n + 12), BEAT * 1.4, 0.24);
-        scheduleHat(offline, master, noiseBuffer, t, 0.2, 0.18); // crisp crash
+        scheduleHat(offline, master, noiseBuffer, t, 0.20, 0.24);
+        for (const m of chord) {
+          scheduleSynth(offline, scBus, t, BEAT * 1.8, m, 0.075, {
+            type: 'sawtooth',
+            cutoffStart: 3000,
+            cutoffEnd: 1100,
+            attack: 0.015,
+            release: 0.25,
+            detuneCents: 11,
+          });
+        }
       }
-    } else if (t < 50.0) {
-      // BREAKDOWN: Calm ambient sustained pads (dynamic density drop + holds)
+    } else if (bar < 22) {
+      // BREAKDOWN (Bars 18..21): Dreamy low-passed chords & soft glassy bells
       if (beatInBar === 0) {
-        scheduleChordImpact(offline, master, t, chord, BEAT * 3.6, 0.22);
-        scheduleTone(offline, master, t, BEAT * 1.8, chord[2] + 12, 'triangle', 0.18, 2800);
+        for (const m of chord) {
+          scheduleSynth(offline, scBus, t, BEAT * 3.8, m, 0.085, {
+            type: 'triangle',
+            cutoffStart: 1400,
+            cutoffEnd: 650,
+            attack: 0.15,
+            release: 0.45,
+            detuneCents: 12,
+          });
+        }
       }
+      // Glassy bell arp
+      const arpNote = chord[beatInBar % chord.length] + 12;
+      scheduleSynth(offline, leadBus, t, BEAT * 0.85, arpNote, 0.11, {
+        type: 'sine',
+        cutoffStart: 4200,
+        cutoffEnd: 2600,
+        detuneCents: 0,
+      });
       if (beatInBar === 2) {
-        scheduleTone(offline, master, t, BEAT * 1.6, chord[1] + 12, 'triangle', 0.16, 2600);
+        scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.06, 0.04);
       }
-      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.05, 0.03);
-    } else if (t < 52.0) {
-      // Short final snare fill
-      for (let s = 0; s < 4; s++) {
-        scheduleSnare(offline, master, noiseBuffer, t + (s / 4) * BEAT, 0.24 + s * 0.05);
+    } else if (bar === 22) {
+      // Quick 1-bar snare fill into Final Drop
+      if (beatInBar < 2) {
+        scheduleKick(offline, master, t, 0.72);
+        scheduleSnare(offline, master, noiseBuffer, t + BEAT * 0.5, 0.26, 0.11);
+      } else {
+        for (let s = 0; s < 4; s++) {
+          scheduleSnare(offline, master, noiseBuffer, t + (s / 4) * BEAT, 0.26 + s * 0.06, 0.1);
+        }
       }
-      scheduleTone(offline, master, t, BEAT * 0.9, 69 + (beatInBar * 3), 'sawtooth', 0.18, 4200);
     } else {
-      // FINAL CLIMAX DROP
-      scheduleKick(offline, master, t, 0.8);
+      // FINAL CLIMAX DROP (Bars 23..end)
+      scheduleKick(offline, master, t, 0.96);
+      duckSidechain(t, 0.16);
       if (beatInBar === 1 || beatInBar === 3) {
-        scheduleSnare(offline, master, noiseBuffer, t, 0.44);
+        scheduleSnare(offline, master, noiseBuffer, t, 0.46, 0.2);
+        scheduleClap(offline, master, noiseBuffer, t, 0.24);
       }
-      scheduleHat(offline, master, noiseBuffer, t, 0.14, 0.045);
-      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.25, 0.08, 0.025);
-      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.16, 0.045);
-      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.75, 0.09, 0.025);
+      scheduleHat(offline, master, noiseBuffer, t, 0.09, 0.03);
+      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.25, 0.055, 0.025);
+      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.5, 0.15, 0.075);
+      scheduleHat(offline, master, noiseBuffer, t + BEAT * 0.75, 0.065, 0.025);
 
-      scheduleTone(offline, master, t, BEAT * 0.45, root, 'sawtooth', 0.24, 1500);
-      scheduleTone(offline, master, t + BEAT * 0.5, BEAT * 0.42, root + 12, 'square', 0.18, 1700);
+      scheduleSynth(offline, scBus, t, BEAT * 0.44, root, 0.28, {
+        type: 'sawtooth',
+        cutoffStart: 1500,
+        cutoffEnd: 380,
+        detuneCents: 6,
+      });
+      scheduleSynth(offline, scBus, t + BEAT * 0.5, BEAT * 0.42, root + 12, 0.21, {
+        type: 'sawtooth',
+        cutoffStart: 1850,
+        cutoffEnd: 520,
+        detuneCents: 6,
+      });
+
       if (beatInBar === 0 || beatInBar === 2) {
-        scheduleChordImpact(offline, master, t, chord.map((n) => n + 12), BEAT * 0.9, 0.24);
+        if (beatInBar === 0) scheduleHat(offline, master, noiseBuffer, t, 0.22, 0.26);
+        for (const m of chord) {
+          scheduleSynth(offline, scBus, t, BEAT * 1.4, m, 0.078, {
+            type: 'sawtooth',
+            cutoffStart: 3600,
+            cutoffEnd: 1300,
+            attack: 0.012,
+            release: 0.2,
+            detuneCents: 11,
+          });
+        }
       }
     }
   }
 
-  // Schedule lead melodies over Verse 1, Chorus Drop, and Final Drop
+  // Schedule Lead Melodies (Verse 1, Chorus Drop, Final Drop)
   const schedulePhrase = (
-    phraseStartSec: number,
-    notes: Array<{ step: number; midi: number; dur: number }>,
-    type: OscillatorType,
-    gain: number,
+    barStart: number,
+    notes: Array<{ s: number; m: number; d: number }>,
+    level: number,
+    harmony = false,
   ) => {
-    for (const note of notes) {
-      const nt = phraseStartSec + note.step * (BEAT / 2);
-      if (nt >= 3.0 && nt < 62.5) {
-        scheduleTone(offline, master, nt, note.dur * (BEAT / 2), note.midi, type, gain, 4600);
+    const t0 = beatStart + barStart * 4 * BEAT;
+    for (const n of notes) {
+      const nt = t0 + n.s * (BEAT / 2);
+      if (nt >= 57.5) continue;
+      scheduleSynth(offline, leadBus, nt, n.d * (BEAT / 2), n.m, level, {
+        type: 'sawtooth',
+        cutoffStart: 3800,
+        cutoffEnd: 1700,
+        attack: 0.012,
+        release: 0.09,
+        detuneCents: 9,
+      });
+      if (harmony) {
+        // Subtle lush third/octave layer in chorus
+        scheduleSynth(offline, leadBus, nt, n.d * (BEAT / 2), n.m - 12, level * 0.45, {
+          type: 'triangle',
+          cutoffStart: 2200,
+          cutoffEnd: 1200,
+          detuneCents: 4,
+        });
       }
     }
   };
 
-  schedulePhrase(startOffset + 8 * BEAT, verseMelody, 'square', 0.16);
-  schedulePhrase(startOffset + 24 * BEAT, verseMelody, 'square', 0.18);
-  schedulePhrase(startOffset + 52 * BEAT, dropMelody, 'square', 0.22);
-  schedulePhrase(startOffset + 68 * BEAT, dropMelody, 'sawtooth', 0.22);
-  schedulePhrase(startOffset + 112 * BEAT, dropMelody, 'square', 0.24);
+  schedulePhrase(0, verseLead, 0.13, false);
+  schedulePhrase(4, verseLead, 0.145, false);
+  schedulePhrase(10, chorusLead, 0.165, true);
+  schedulePhrase(14, chorusLead, 0.17, true);
+  schedulePhrase(23, chorusLead, 0.175, true);
 
   const rendered = await offline.startRendering();
   return {
     buffer: rendered,
     info: {
-      trackId: 'demo:neon-overdrive-128bpm',
+      trackId: 'demo:midnight-circuit-126bpm',
       title: DEMO_TITLE,
       sourceType: 'demo',
       duration: rendered.duration,

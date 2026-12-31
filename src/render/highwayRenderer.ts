@@ -213,20 +213,38 @@ export class HighwayRenderer {
       }
     }
 
-    // 2. Scrolling BPM-synced horizontal perspective beat bars
-    const beatPeriod = 60 / Math.max(60, chart.bpm);
-    const firstBeat = Math.floor((audioTime - chart.beatOffset) / beatPeriod) * beatPeriod + chart.beatOffset;
-    ctx.strokeStyle = `rgba(148, 128, 255, ${0.18 + beatEnergy * 0.22})`;
-    for (let bt = firstBeat; bt < audioTime + approachSec; bt += beatPeriod) {
-      const prog = 1 - (bt - audioTime) / approachSec;
-      if (prog < 0.02 || prog > 1.2) continue;
-      const d = projectDepth(prog);
-      const sp = getRoadSpanAt(geom, d);
-      ctx.lineWidth = prog > 0.7 ? 2 : 1;
-      ctx.beginPath();
-      ctx.moveTo(geom.centerX - sp.halfWidth, sp.y);
-      ctx.lineTo(geom.centerX + sp.halfWidth, sp.y);
-      ctx.stroke();
+    // 2. Scrolling horizontal perspective beat bars aligned directly to tracked chart.beats
+    ctx.strokeStyle = `rgba(148, 128, 255, ${0.2 + beatEnergy * 0.24})`;
+    const beats = chart.beats;
+    if (beats && beats.length > 0) {
+      for (let i = 0; i < beats.length; i++) {
+        const bt = beats[i];
+        if (bt < audioTime - 0.15) continue;
+        if (bt > audioTime + approachSec) break;
+        const prog = 1 - (bt - audioTime) / approachSec;
+        if (prog < 0.02 || prog > 1.15) continue;
+        const d = projectDepth(prog);
+        const sp = getRoadSpanAt(geom, d);
+        ctx.lineWidth = prog > 0.7 ? 2 : 1;
+        ctx.beginPath();
+        ctx.moveTo(geom.centerX - sp.halfWidth, sp.y);
+        ctx.lineTo(geom.centerX + sp.halfWidth, sp.y);
+        ctx.stroke();
+      }
+    } else {
+      const beatPeriod = 60 / Math.max(60, chart.bpm);
+      const firstBeat = Math.floor((audioTime - chart.beatOffset) / beatPeriod) * beatPeriod + chart.beatOffset;
+      for (let bt = firstBeat; bt < audioTime + approachSec; bt += beatPeriod) {
+        const prog = 1 - (bt - audioTime) / approachSec;
+        if (prog < 0.02 || prog > 1.15) continue;
+        const d = projectDepth(prog);
+        const sp = getRoadSpanAt(geom, d);
+        ctx.lineWidth = prog > 0.7 ? 2 : 1;
+        ctx.beginPath();
+        ctx.moveTo(geom.centerX - sp.halfWidth, sp.y);
+        ctx.lineTo(geom.centerX + sp.halfWidth, sp.y);
+        ctx.stroke();
+      }
     }
 
     // 3. Lane dividers and glowing road rails
@@ -379,7 +397,10 @@ export class HighwayRenderer {
 
     if (ev.type === 'single') {
       const lane = ev.lanes[0];
-      const q = getLaneQuad(geom, lane, headDepth, Math.max(0, headDepth - tileThick), 0.06);
+      // Center the tile directly on headDepth so the white hit line bisects it at exact event time
+      const frontD = headDepth + tileThick * 0.5;
+      const backD = Math.max(0, headDepth - tileThick * 0.5);
+      const q = getLaneQuad(geom, lane, frontD, backD, 0.06);
       this.drawQuad(
         ctx,
         q,
@@ -387,22 +408,28 @@ export class HighwayRenderer {
         isMissed ? '#ff3355' : '#ffffff',
         headProg > 0.5 ? 2 : 1,
       );
-      // Bright pixel bevel strip at leading edge
-      const bevel = getLaneQuad(geom, lane, headDepth, Math.max(0, headDepth - tileThick * 0.32), 0.14);
+      // Bright pixel center stripe
+      const bevel = getLaneQuad(
+        geom,
+        lane,
+        headDepth + tileThick * 0.16,
+        Math.max(0, headDepth - tileThick * 0.16),
+        0.14,
+      );
       this.drawQuad(ctx, bevel, isMissed ? '#773344' : '#ffffff');
       return;
     }
 
     if (ev.type === 'multi') {
-      // Draw horizontal neon connector bar linking chord lanes so it clearly reads as a chord
+      // Draw horizontal neon connector bar linking chord lanes directly through headDepth center
       const minL = ev.lanes[0];
       const maxL = ev.lanes[ev.lanes.length - 1];
-      const backD = Math.max(0, headDepth - tileThick * 0.72);
-      const frontSpan = getRoadSpanAt(geom, headDepth);
-      const backSpan = getRoadSpanAt(geom, backD);
-      const xStart = geom.centerX - frontSpan.halfWidth + frontSpan.halfWidth * 2 * ((minL + 0.5) / LANE_COUNT);
-      const xEnd = geom.centerX - frontSpan.halfWidth + frontSpan.halfWidth * 2 * ((maxL + 0.5) / LANE_COUNT);
-      const barY = (frontSpan.y + backSpan.y) * 0.5;
+      const frontD = headDepth + tileThick * 0.52;
+      const backD = Math.max(0, headDepth - tileThick * 0.52);
+      const centerSpan = getRoadSpanAt(geom, headDepth);
+      const xStart = geom.centerX - centerSpan.halfWidth + centerSpan.halfWidth * 2 * ((minL + 0.5) / LANE_COUNT);
+      const xEnd = geom.centerX - centerSpan.halfWidth + centerSpan.halfWidth * 2 * ((maxL + 0.5) / LANE_COUNT);
+      const barY = centerSpan.y;
       ctx.fillStyle = isMissed ? '#ff3355' : TILE_ACCENTS.multiGlow;
       ctx.globalAlpha = isMissed ? 0.4 : 0.85;
       ctx.fillRect(xStart, barY - 4, xEnd - xStart, 8);
@@ -410,7 +437,7 @@ export class HighwayRenderer {
 
       for (const lane of ev.lanes) {
         const alreadyPressed = re.hitLanes.has(lane);
-        const q = getLaneQuad(geom, lane, headDepth, Math.max(0, headDepth - tileThick * 1.08), 0.045);
+        const q = getLaneQuad(geom, lane, frontD, backD, 0.045);
         this.drawQuad(
           ctx,
           q,
@@ -421,8 +448,8 @@ export class HighwayRenderer {
         const core = getLaneQuad(
           geom,
           lane,
+          headDepth + tileThick * 0.2,
           Math.max(0, headDepth - tileThick * 0.2),
-          Math.max(0, headDepth - tileThick * 0.75),
           0.22,
         );
         this.drawQuad(ctx, core, '#ffffff');
@@ -472,11 +499,23 @@ export class HighwayRenderer {
         );
       }
 
-      // Anchor head tile
+      // Anchor head tile centered on frontD when pending, clamped to hit line when holding
       if (re.state !== 'hit') {
-        const headQ = getLaneQuad(geom, lane, frontD, Math.max(0, frontD - tileThick * 0.95), 0.06);
+        const headQ = getLaneQuad(
+          geom,
+          lane,
+          frontD + tileThick * 0.46,
+          Math.max(0, frontD - tileThick * 0.46),
+          0.06,
+        );
         this.drawQuad(ctx, headQ, isMissed ? '#552233' : LANE_COLORS[lane], '#ffffff', 2.5);
-        const cap = getLaneQuad(geom, lane, frontD, Math.max(0, frontD - tileThick * 0.32), 0.16);
+        const cap = getLaneQuad(
+          geom,
+          lane,
+          frontD + tileThick * 0.16,
+          Math.max(0, frontD - tileThick * 0.16),
+          0.16,
+        );
         this.drawQuad(ctx, cap, TILE_ACCENTS.holdHighlight);
       }
       return;

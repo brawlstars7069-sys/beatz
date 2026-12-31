@@ -43,6 +43,8 @@ export class HitJudge {
   public readonly runtimeEvents: RuntimeEvent[];
   public readonly stats: GameStats;
   private feedbacks: JudgeFeedback[] = [];
+  /** Sum of weights of events resolved so far (drives live accuracy accurately!). */
+  private resolvedWeight = 0;
 
   constructor(chart: Chart) {
     this.runtimeEvents = chart.events.map((event) => ({
@@ -99,12 +101,18 @@ export class HitJudge {
   }
 
   private recalcAccuracy(): void {
-    if (this.stats.totalWeight <= 0) {
+    if (this.resolvedWeight <= 0) {
       this.stats.accuracy = 100;
       return;
     }
-    const raw = (this.stats.achievedWeight / this.stats.totalWeight) * 100;
+    const raw = (this.stats.achievedWeight / this.resolvedWeight) * 100;
     this.stats.accuracy = Math.round(Math.min(100, Math.max(0, raw)) * 10) / 10;
+  }
+
+  private resolveWeight(weight: number, achieved: number): void {
+    this.resolvedWeight += weight;
+    this.stats.achievedWeight += achieved;
+    this.recalcAccuracy();
   }
 
   private pushFeedback(fb: JudgeFeedback): void {
@@ -129,9 +137,8 @@ export class HitJudge {
         const bonus = Math.round(SCORE_COMBO_BONUS * this.comboMultiplier());
         this.stats.score += bonus;
         this.stats.perfect++;
-        this.stats.achievedWeight += 1.5;
         this.addCombo(1);
-        this.recalcAccuracy();
+        this.resolveWeight(1.5, 1.5);
         this.pushFeedback({
           kind: 'combo',
           lanes: [lane],
@@ -194,12 +201,11 @@ export class HitJudge {
       this.addCombo(1);
       if (isPerfect) {
         this.stats.perfect++;
-        this.stats.achievedWeight += 1.0;
+        this.resolveWeight(1.0, 1.0);
       } else {
         this.stats.good++;
-        this.stats.achievedWeight += 0.65;
+        this.resolveWeight(1.0, 0.65);
       }
-      this.recalcAccuracy();
       this.pushFeedback({
         kind: isPerfect ? 'perfect' : 'good',
         lanes: [lane],
@@ -227,12 +233,11 @@ export class HitJudge {
         this.addCombo(1);
         if (isPerfect) {
           this.stats.perfect++;
-          this.stats.achievedWeight += count;
+          this.resolveWeight(count, count);
         } else {
           this.stats.good++;
-          this.stats.achievedWeight += count * 0.65;
+          this.resolveWeight(count, count * 0.65);
         }
-        this.recalcAccuracy();
         this.pushFeedback({
           kind: isPerfect ? 'perfect' : 'good',
           lanes: [...ev.lanes],
@@ -285,9 +290,8 @@ export class HitJudge {
         const bonus = Math.round(SCORE_COMBO_BONUS * this.comboMultiplier());
         this.stats.score += bonus;
         this.stats.perfect++;
-        this.stats.achievedWeight += 1.5;
         this.addCombo(1);
-        this.recalcAccuracy();
+        this.resolveWeight(1.5, 1.5);
         this.pushFeedback({
           kind: 'combo',
           lanes: [lane],
@@ -327,9 +331,8 @@ export class HitJudge {
         const pts = Math.round(SCORE_PERFECT * this.comboMultiplier());
         this.stats.score += pts;
         this.stats.perfect++;
-        this.stats.achievedWeight += 1.5;
         this.addCombo(1);
-        this.recalcAccuracy();
+        this.resolveWeight(1.5, 1.5);
         this.pushFeedback({
           kind: 'perfect',
           lanes: [lane],
@@ -344,8 +347,7 @@ export class HitJudge {
         re.resolvedAt = time;
         this.stats.miss++;
         this.stats.combo = 0;
-        this.stats.achievedWeight += 1.5 * ratio * 0.5;
-        this.recalcAccuracy();
+        this.resolveWeight(1.5, 1.5 * ratio * 0.5);
         this.pushFeedback({
           kind: 'miss',
           lanes: [lane],
@@ -370,7 +372,7 @@ export class HitJudge {
             re.resolvedAt = time;
             this.stats.miss++;
             this.stats.combo = 0;
-            this.recalcAccuracy();
+            this.resolveWeight(1.5, 0);
             this.pushFeedback({
               kind: 'miss',
               lanes: [ev.lanes[0]],
@@ -384,12 +386,11 @@ export class HitJudge {
           re.state = 'missed';
           re.resolvedAt = time;
           // If a multi chord had partial hits, credit partial accuracy weight
-          if (ev.type === 'multi' && re.hitLanes.size > 0) {
-            this.stats.achievedWeight += re.hitLanes.size * 0.25;
-          }
+          const evWeight = ev.type === 'multi' ? ev.lanes.length : ev.type === 'hold' ? 1.5 : 1.0;
+          const partial = ev.type === 'multi' && re.hitLanes.size > 0 ? re.hitLanes.size * 0.25 : 0;
           this.stats.miss++;
           this.stats.combo = 0;
-          this.recalcAccuracy();
+          this.resolveWeight(evWeight, partial);
           this.pushFeedback({
             kind: 'miss',
             lanes: [...ev.lanes],
@@ -422,9 +423,8 @@ export class HitJudge {
             const pts = Math.round(SCORE_PERFECT * this.comboMultiplier());
             this.stats.score += pts;
             this.stats.perfect++;
-            this.stats.achievedWeight += 1.5;
             this.addCombo(1);
-            this.recalcAccuracy();
+            this.resolveWeight(1.5, 1.5);
             this.pushFeedback({
               kind: 'perfect',
               lanes: [ev.lanes[0]],
@@ -441,8 +441,7 @@ export class HitJudge {
             re.resolvedAt = time;
             this.stats.miss++;
             this.stats.combo = 0;
-            this.stats.achievedWeight += 1.5 * ratio * 0.6;
-            this.recalcAccuracy();
+            this.resolveWeight(1.5, 1.5 * ratio * 0.6);
             this.pushFeedback({
               kind: 'miss',
               lanes: [ev.lanes[0]],

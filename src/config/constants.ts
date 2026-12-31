@@ -59,9 +59,9 @@ export const TILE_ACCENTS = {
 
 /** How many seconds ahead a tile spawns at the horizon before reaching the hit line. */
 export const APPROACH_TIME_SEC: Record<Difficulty, number> = {
-  easy: 2.35,
-  normal: 1.95,
-  hard: 1.6,
+  easy: 1.75,
+  normal: 1.45,
+  hard: 1.18,
 };
 
 /** Scoring constants. */

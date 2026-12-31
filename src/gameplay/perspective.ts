@@ -66,14 +66,14 @@ export function computeRoadGeometry(width: number, height: number): RoadGeometry
 export function projectDepth(progress: number): number {
   const clamped = Math.max(0, progress);
   if (clamped <= 1) {
-    // Projective foreshortening curve: z = d / (1 + k*(1 - p)) normalized so f(0)=0, f(1)=1
-    const k = 3.2;
+    // Smooth projective foreshortening (k=1.65 prevents sudden whip near the hit line)
+    const k = 1.65;
     return clamped / (1 + k * (1 - clamped));
   }
-  // Linear extrapolation past the hit line (slightly accelerated slope matching derivative at p=1)
-  const k = 3.2;
+  // Linear extrapolation past the hit line matching derivative at p=1
+  const k = 1.65;
   const slopeAt1 = 1 + k;
-  return 1 + (clamped - 1) * slopeAt1 * 0.6;
+  return 1 + (clamped - 1) * slopeAt1 * 0.65;
 }
 
 export function getRoadSpanAt(geom: RoadGeometry, depthFactor: number): { y: number; halfWidth: number } {

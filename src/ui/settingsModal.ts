@@ -66,7 +66,7 @@ export class SettingsModal {
             <label for="beatz-offset" class="setting-label">Калибровка задержки</label>
             <span class="setting-val offset-val">0 мс</span>
           </div>
-          <input id="beatz-offset" type="range" min="-150" max="150" step="5" class="pixel-slider offset-slider" />
+          <input id="beatz-offset" type="range" min="-200" max="200" step="5" class="pixel-slider offset-slider" />
         </div>
 
         <label class="setting-toggle">

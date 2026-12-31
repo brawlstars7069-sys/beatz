@@ -2,31 +2,111 @@ import { computeMagnitudeSpectrum, createHannWindow, fftInPlace } from '../audio
 
 export const FFT_SIZE = 2048;
 export const HOP_SIZE = 512;
+export const MEL_BANDS = 40;
+const MEL_MIN_HZ = 35;
+const MEL_MAX_HZ = 14000;
+
+/**
+ * Exact timestamp (seconds) at the CENTER of STFT frame `frame`.
+ * Eliminates the -FFT_SIZE/2 (~23.2 ms @ 44.1 kHz) systematic early shift.
+ */
+export function frameToTimeSec(frame: number, sampleRate: number): number {
+  return (frame * HOP_SIZE + FFT_SIZE * 0.5) / sampleRate;
+}
 
 export interface AudioFeatures {
   frameCount: number;
   hopSec: number;
+  /** Offset in seconds from frame*hopSec to the STFT window center. */
+  frameOffsetSec: number;
   duration: number;
-  /** 5 perceptual SuperFlux onset novelty envelopes (normalized [0..1]). */
+  /** 5 perceptual Mel-SuperFlux band onset envelopes (normalized relative to global scale). */
   subKick: Float32Array;
   bass: Float32Array;
   mid: Float32Array;
   lead: Float32Array;
   air: Float32Array;
-  /** Combined weighted onset novelty envelope (normalized [0..1]). */
+  /** Local-mean-subtracted onset novelty envelope for note selection [0..1+]. */
   onsetEnv: Float32Array;
-  /** Kick + Mid emphasis for beat phase locking. */
-  kickMidEnv: Float32Array;
+  /** Smoothed beat-salience envelope (kick + bass + mid + lead) for DP beat tracking. */
+  beatEnv: Float32Array;
   /** Smooth macro energy curve (2.5s window, normalized [0..1]). */
   macroEnergy: Float32Array;
-  /** Normalized spectral centroid across 300-5500 Hz [0..1] (melody contour). */
+  /** Normalized melodic contour across 200-3500 Hz [0..1]. */
   centroid: Float32Array;
   /** Spectral flatness [0..1] (0 = tonal/sustained, 1 = noise/percussive). */
   flatness: Float32Array;
   /** Short-term tonal sustain energy (bass + mid + lead, normalized [0..1]). */
   sustainEnergy: Float32Array;
-  /** High-band micro-onset density proxy for snare rolls / build-ups. */
+  /** Mid+high micro-onset density proxy for snare rolls / build-ups. */
   rollFlux: Float32Array;
+}
+
+interface MelFilter {
+  startBin: number;
+  weights: Float32Array;
+  centerHz: number;
+}
+
+function hzToMel(hz: number): number {
+  return 2595 * Math.log10(1 + hz / 700);
+}
+
+function melToHz(mel: number): number {
+  return 700 * (Math.pow(10, mel / 2595) - 1);
+}
+
+function buildMelFilterbank(sampleRate: number, binCount: number): MelFilter[] {
+  const minMel = hzToMel(MEL_MIN_HZ);
+  const maxMel = hzToMel(Math.min(MEL_MAX_HZ, sampleRate * 0.48));
+  const pointsHz: number[] = [];
+  for (let i = 0; i < MEL_BANDS + 2; i++) {
+    const mel = minMel + ((maxMel - minMel) * i) / (MEL_BANDS + 1);
+    pointsHz.push(melToHz(mel));
+  }
+
+  const hzPerBin = sampleRate / FFT_SIZE;
+  const filters: MelFilter[] = [];
+
+  for (let m = 0; m < MEL_BANDS; m++) {
+    const leftHz = pointsHz[m];
+    const centerHz = pointsHz[m + 1];
+    const rightHz = pointsHz[m + 2];
+
+    const startBin = Math.max(1, Math.floor(leftHz / hzPerBin));
+    const endBin = Math.min(binCount - 1, Math.ceil(rightHz / hzPerBin));
+    const len = Math.max(1, endBin - startBin + 1);
+    const weights = new Float32Array(len);
+    let sum = 0;
+
+    for (let i = 0; i < len; i++) {
+      const binHz = (startBin + i) * hzPerBin;
+      let w = 0;
+      if (binHz >= leftHz && binHz <= centerHz) {
+        w = (binHz - leftHz) / Math.max(1e-6, centerHz - leftHz);
+      } else if (binHz > centerHz && binHz <= rightHz) {
+        w = (rightHz - binHz) / Math.max(1e-6, rightHz - centerHz);
+      }
+      weights[i] = w;
+      sum += w;
+    }
+
+    // Fallback: ensure narrow low-frequency Mel bands always capture at least their nearest FFT bin
+    if (sum < 1e-6) {
+      const nearest = Math.min(binCount - 1, Math.max(1, Math.round(centerHz / hzPerBin)));
+      filters.push({
+        startBin: nearest,
+        weights: new Float32Array([1]),
+        centerHz,
+      });
+    } else {
+      const inv = 1 / sum;
+      for (let i = 0; i < len; i++) weights[i] *= inv;
+      filters.push({ startBin, weights, centerHz });
+    }
+  }
+
+  return filters;
 }
 
 export function downmixToMono(channels: Float32Array[]): Float32Array {
@@ -61,7 +141,6 @@ export function downmixToMono(channels: Float32Array[]): Float32Array {
 
 function percentile(values: Float32Array, p: number): number {
   if (values.length === 0) return 0;
-  // Subsample large arrays for speed while remaining deterministic
   const stride = Math.max(1, Math.floor(values.length / 4096));
   const sample: number[] = [];
   for (let i = 0; i < values.length; i += stride) {
@@ -72,15 +151,27 @@ function percentile(values: Float32Array, p: number): number {
   return sample[idx];
 }
 
-function normalizeByPercentile(arr: Float32Array, p = 0.99): void {
-  const ref = percentile(arr, p);
+function arrayMax(arr: Float32Array): number {
+  let max = 0;
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] > max) max = arr[i];
+  }
+  return max;
+}
+
+function normalizeByPercentile(arr: Float32Array, p = 0.99, cap = 1.6): void {
+  let ref = percentile(arr, p);
+  if (ref <= 1e-6) {
+    // Fallback to true max so sparse tracks (single hit / long quiet intro) are never zeroed out
+    ref = arrayMax(arr);
+  }
   if (ref <= 1e-6) {
     arr.fill(0);
     return;
   }
   const inv = 1 / ref;
   for (let i = 0; i < arr.length; i++) {
-    arr[i] = Math.min(1.5, Math.max(0, arr[i] * inv));
+    arr[i] = Math.min(cap, Math.max(0, arr[i] * inv));
   }
 }
 
@@ -100,8 +191,18 @@ function movingAverage(arr: Float32Array, halfWin: number): Float32Array {
   return out;
 }
 
+function subtractLocalMeanHwr(arr: Float32Array, halfWin: number, meanScale = 0.92): Float32Array {
+  const localMean = movingAverage(arr, halfWin);
+  const out = new Float32Array(arr.length);
+  for (let i = 0; i < arr.length; i++) {
+    const diff = arr[i] - localMean[i] * meanScale;
+    out[i] = diff > 0 ? diff : 0;
+  }
+  return out;
+}
+
 /**
- * Extracts 5-band log-compressed SuperFlux onset envelopes and musical descriptors.
+ * Extracts calibrated 40-band Mel-SuperFlux onset/beat envelopes and clean musical descriptors.
  */
 export function analyzeAudioFeatures(
   mono: Float32Array,
@@ -109,22 +210,47 @@ export function analyzeAudioFeatures(
   onProgress?: (fraction: number) => void,
 ): AudioFeatures {
   const hopSec = HOP_SIZE / sampleRate;
+  const frameOffsetSec = (FFT_SIZE * 0.5) / sampleRate;
   const duration = mono.length / sampleRate;
-  const frameCount = mono.length >= FFT_SIZE
-    ? Math.floor((mono.length - FFT_SIZE) / HOP_SIZE) + 1
-    : 1;
+  const frameCount =
+    mono.length >= FFT_SIZE ? Math.floor((mono.length - FFT_SIZE) / HOP_SIZE) + 1 : 1;
   const binCount = FFT_SIZE / 2;
-  const hzPerBin = sampleRate / FFT_SIZE;
+  const magScale = 1 / (FFT_SIZE * 0.25); // Hann window coherent gain normalization
 
   const win = createHannWindow(FFT_SIZE);
+  const filters = buildMelFilterbank(sampleRate, binCount);
   const re = new Float32Array(FFT_SIZE);
   const im = new Float32Array(FFT_SIZE);
   const mag = new Float32Array(binCount);
-  const logMag = new Float32Array(binCount);
+  const melLog = new Float32Array(MEL_BANDS);
+  const prev1 = new Float32Array(MEL_BANDS);
+  const prev2 = new Float32Array(MEL_BANDS);
+  const melSortScratch: number[] = new Array(MEL_BANDS);
 
-  // SuperFlux ring buffer storing previous 2 frames for max-filtering across [k-1, k, k+1]
-  const prev1 = new Float32Array(binCount);
-  const prev2 = new Float32Array(binCount);
+  // Classify Mel bands into 5 perceptual regions
+  const bandGroup: Uint8Array = new Uint8Array(MEL_BANDS);
+  const counts = [0, 0, 0, 0, 0];
+  let centBandLo = MEL_BANDS;
+  let centBandHi = 0;
+
+  for (let m = 0; m < MEL_BANDS; m++) {
+    const hz = filters[m].centerHz;
+    if (hz < 140) bandGroup[m] = 0; // subKick
+    else if (hz < 320) bandGroup[m] = 1; // bass
+    else if (hz < 2200) bandGroup[m] = 2; // mid
+    else if (hz < 6500) bandGroup[m] = 3; // lead
+    else bandGroup[m] = 4; // air
+    counts[bandGroup[m]]++;
+
+    if (hz >= 200 && hz <= 3500) {
+      if (m < centBandLo) centBandLo = m;
+      if (m > centBandHi) centBandHi = m;
+    }
+  }
+  if (centBandLo >= centBandHi) {
+    centBandLo = 0;
+    centBandHi = MEL_BANDS - 1;
+  }
 
   const subKick = new Float32Array(frameCount);
   const bass = new Float32Array(frameCount);
@@ -136,17 +262,9 @@ export function analyzeAudioFeatures(
   const flatness = new Float32Array(frameCount);
   const sustainRaw = new Float32Array(frameCount);
 
-  const binForHz = (hz: number) =>
-    Math.min(binCount - 1, Math.max(1, Math.round(hz / hzPerBin)));
-
-  const bSubLo = binForHz(20);
-  const bSubHi = binForHz(120);
-  const bBassHi = binForHz(350);
-  const bMidHi = binForHz(1800);
-  const bLeadHi = binForHz(5500);
-  const bAirHi = binForHz(16000);
-  const bCentLo = binForHz(250);
-  const bCentHi = binForHz(5500);
+  const hzPerBin = sampleRate / FFT_SIZE;
+  const bFlatLo = Math.max(1, Math.round(250 / hzPerBin));
+  const bFlatHi = Math.min(binCount - 1, Math.round(5500 / hzPerBin));
   const progressStep = Math.max(1, Math.floor(frameCount / 20));
 
   for (let f = 0; f < frameCount; f++) {
@@ -163,133 +281,201 @@ export function analyzeAudioFeatures(
     fftInPlace(re, im);
     computeMagnitudeSpectrum(re, im, mag);
 
-    // Log magnitude compression (perceptual loudness)
+    // Apply coherent gain scaling for amplitude-invariant Mel energies
     for (let k = 0; k < binCount; k++) {
-      logMag[k] = Math.log1p(10 * mag[k]);
+      mag[k] *= magScale;
     }
 
-    // SuperFlux per perceptual band (compare against local max in frame f-2)
+    // 40-band triangular Mel energies with calibrated log compression
+    for (let m = 0; m < MEL_BANDS; m++) {
+      const flt = filters[m];
+      let e = 0;
+      const w = flt.weights;
+      const sb = flt.startBin;
+      for (let i = 0; i < w.length; i++) {
+        e += mag[sb + i] * w[i];
+      }
+      const lm = Math.log1p(80 * e);
+      melLog[m] = lm;
+      melSortScratch[m] = lm;
+    }
+
+    // Per-band SuperFlux without bass smearing
     let fSub = 0;
     let fBass = 0;
     let fMid = 0;
     let fLead = 0;
     let fAir = 0;
     let sustainSum = 0;
+    let sustainCnt = 0;
 
-    let centNum = 0;
-    let centDen = 0;
-    let logGeoSum = 0;
-    let arithSum = 0;
-    let flatCount = 0;
-
-    const hasPrev = f >= 2;
-    for (let k = bSubLo; k <= bAirHi; k++) {
-      const cur = logMag[k];
-      if (hasPrev) {
-        const kLo = k > 0 ? k - 1 : 0;
-        const kHi = k + 1 < binCount ? k + 1 : binCount - 1;
-        const refMax = Math.max(prev2[kLo], prev2[k], prev2[kHi]);
-        const diff = cur - refMax;
+    if (f >= 1) {
+      for (let m = 0; m < MEL_BANDS; m++) {
+        const cur = melLog[m];
+        const hz = filters[m].centerHz;
+        let ref: number;
+        if (hz < 250) {
+          // Low bands: clean temporal positive difference (prevents basslines smearing kicks)
+          ref = f >= 2 ? Math.max(prev1[m], prev2[m]) : prev1[m];
+        } else {
+          // Mid/high bands: 3-band local max-filter at t-1 (suppresses vibrato/tremolo)
+          const mLo = m > 0 ? m - 1 : 0;
+          const mHi = m + 1 < MEL_BANDS ? m + 1 : MEL_BANDS - 1;
+          ref = Math.max(prev1[mLo], prev1[m], prev1[mHi]);
+        }
+        const diff = cur - ref;
         if (diff > 0) {
-          if (k <= bSubHi) fSub += diff;
-          else if (k <= bBassHi) fBass += diff;
-          else if (k <= bMidHi) fMid += diff;
-          else if (k <= bLeadHi) fLead += diff;
+          const grp = bandGroup[m];
+          if (grp === 0) fSub += diff;
+          else if (grp === 1) fBass += diff;
+          else if (grp === 2) fMid += diff;
+          else if (grp === 3) fLead += diff;
           else fAir += diff;
         }
+        if (grpIsTonal(bandGroup[m])) {
+          sustainSum += cur;
+          sustainCnt++;
+        }
       }
-
-      if (k >= bSubHi && k <= bLeadHi) {
-        sustainSum += cur;
-      }
-
-      if (k >= bCentLo && k <= bCentHi) {
-        const m = mag[k];
-        centNum += k * m;
-        centDen += m;
-        logGeoSum += Math.log(m + 1e-6);
-        arithSum += m + 1e-6;
-        flatCount++;
+    } else {
+      for (let m = 0; m < MEL_BANDS; m++) {
+        if (grpIsTonal(bandGroup[m])) {
+          sustainSum += melLog[m];
+          sustainCnt++;
+        }
       }
     }
 
-    subKick[f] = fSub / Math.max(1, bSubHi - bSubLo + 1);
-    bass[f] = fBass / Math.max(1, bBassHi - bSubHi);
-    mid[f] = fMid / Math.max(1, bMidHi - bBassHi);
-    lead[f] = fLead / Math.max(1, bLeadHi - bMidHi);
-    air[f] = fAir / Math.max(1, bAirHi - bLeadHi);
-    sustainRaw[f] = sustainSum / Math.max(1, bLeadHi - bSubHi + 1);
+    subKick[f] = fSub / Math.max(1, counts[0]);
+    bass[f] = fBass / Math.max(1, counts[1]);
+    mid[f] = fMid / Math.max(1, counts[2]);
+    lead[f] = fLead / Math.max(1, counts[3]);
+    air[f] = fAir / Math.max(1, counts[4]);
+    sustainRaw[f] = sustainSum / Math.max(1, sustainCnt);
 
-    if (centDen > 1e-5) {
-      const rawBin = centNum / centDen;
-      centroid[f] = Math.min(1, Math.max(0, (rawBin - bCentLo) / Math.max(1, bCentHi - bCentLo)));
+    // Melodic contour across 200-3500 Hz using only Mel bands above frame median
+    melSortScratch.sort((a, b) => a - b);
+    const frameMedian = melSortScratch[MEL_BANDS >> 1] ?? 0;
+    let cNum = 0;
+    let cDen = 0;
+    for (let m = centBandLo; m <= centBandHi; m++) {
+      const above = melLog[m] - frameMedian;
+      if (above > 0.02) {
+        cNum += (m - centBandLo) * above;
+        cDen += above;
+      }
+    }
+    if (cDen > 1e-4) {
+      centroid[f] = Math.min(1, Math.max(0, cNum / (cDen * Math.max(1, centBandHi - centBandLo))));
     } else {
       centroid[f] = f > 0 ? centroid[f - 1] : 0.5;
     }
 
+    // Spectral flatness over 250-5500 Hz (0 = tonal/sustained, 1 = noise/percussive)
+    let logGeoSum = 0;
+    let arithSum = 0;
+    let flatCount = 0;
+    for (let k = bFlatLo; k <= bFlatHi; k++) {
+      const m = mag[k];
+      logGeoSum += Math.log(m + 1e-6);
+      arithSum += m + 1e-6;
+      flatCount++;
+    }
     if (flatCount > 0 && arithSum > 1e-5) {
-      const geoMean = Math.exp(logGeoSum / flatCount);
-      const arithMean = arithSum / flatCount;
-      flatness[f] = Math.min(1, Math.max(0, geoMean / arithMean));
+      flatness[f] = Math.min(1, Math.max(0, Math.exp(logGeoSum / flatCount) / (arithSum / flatCount)));
     } else {
       flatness[f] = 1;
     }
 
     prev2.set(prev1);
-    prev1.set(logMag);
+    prev1.set(melLog);
 
     if (onProgress && f % progressStep === 0) {
       onProgress(f / frameCount);
     }
   }
 
-  // Normalize all SuperFlux bands independently so melody/vocal attacks aren't buried by bass
-  normalizeByPercentile(subKick, 0.985);
-  normalizeByPercentile(bass, 0.985);
-  normalizeByPercentile(mid, 0.985);
-  normalizeByPercentile(lead, 0.985);
-  normalizeByPercentile(air, 0.985);
+  // Normalize perceptual bands gently using 99th percentile (fallback to max for sparse audio;
+  // do NOT amplify sparse noisy air band to equal kicks!)
+  const bandRef = (arr: Float32Array) => {
+    const p = percentile(arr, 0.99);
+    return p > 1e-6 ? p : arrayMax(arr);
+  };
+  const pSub = bandRef(subKick);
+  const pBass = bandRef(bass);
+  const pMid = bandRef(mid);
+  const pLead = bandRef(lead);
+  const pAir = bandRef(air);
+  const globalRef = Math.max(pSub, pBass, pMid, pLead, pAir, 1e-5);
 
-  const onsetEnv = new Float32Array(frameCount);
-  const kickMidEnv = new Float32Array(frameCount);
-  const rollRaw = new Float32Array(frameCount);
+  const scaleBand = (arr: Float32Array, pBand: number, selfWeight: number) => {
+    const denom = Math.max(1e-5, pBand * selfWeight + globalRef * (1 - selfWeight));
+    const inv = 1 / denom;
+    for (let i = 0; i < arr.length; i++) {
+      arr[i] = Math.min(1.6, Math.max(0, arr[i] * inv));
+    }
+  };
+
+  scaleBand(subKick, pSub, 0.72);
+  scaleBand(bass, pBass, 0.60);
+  scaleBand(mid, pMid, 0.72);
+  scaleBand(lead, pLead, 0.65);
+  scaleBand(air, pAir, 0.35); // keep hi-hat hiss restrained
+
+  // Weighted onset & beat envelopes
+  const rawOnset = new Float32Array(frameCount);
+  const rawBeat = new Float32Array(frameCount);
+  const rawRoll = new Float32Array(frameCount);
 
   for (let i = 0; i < frameCount; i++) {
-    onsetEnv[i] =
-      0.30 * subKick[i] +
-      0.16 * bass[i] +
-      0.26 * mid[i] +
+    rawBeat[i] = 0.45 * subKick[i] + 0.15 * bass[i] + 0.30 * mid[i] + 0.10 * lead[i];
+    rawOnset[i] =
+      0.34 * subKick[i] +
+      0.14 * bass[i] +
+      0.30 * mid[i] +
       0.18 * lead[i] +
-      0.10 * air[i];
-    kickMidEnv[i] = 0.58 * subKick[i] + 0.14 * bass[i] + 0.28 * mid[i];
-    rollRaw[i] = 0.45 * mid[i] + 0.55 * air[i];
+      0.04 * air[i];
+    rawRoll[i] = 0.40 * mid[i] + 0.35 * lead[i] + 0.25 * air[i];
   }
-  normalizeByPercentile(onsetEnv, 0.99);
-  normalizeByPercentile(kickMidEnv, 0.99);
 
-  // Smooth macro energy over ~2.5s window to distinguish verse vs chorus/drop
-  const macroHalfWin = Math.max(4, Math.round(1.25 / hopSec));
-  const macroRaw = movingAverage(rawRms, macroHalfWin);
-  normalizeByPercentile(macroRaw, 0.95);
+  // Local-mean subtraction + half-wave rectification eliminates steady loudness & reverb mud
+  const meanHalfWin = Math.max(3, Math.round(0.14 / hopSec));
+  const onsetEnv = subtractLocalMeanHwr(rawOnset, meanHalfWin, 0.92);
+  const beatHwr = subtractLocalMeanHwr(rawBeat, meanHalfWin, 0.92);
+
+  // Mild [0.2, 0.6, 0.2] smoothing on beatEnv for stable DP beat tracking
+  const beatEnv = new Float32Array(frameCount);
   for (let i = 0; i < frameCount; i++) {
-    macroRaw[i] = Math.min(1, macroRaw[i]);
+    const a = i > 0 ? beatHwr[i - 1] : beatHwr[i];
+    const b = beatHwr[i];
+    const c = i + 1 < frameCount ? beatHwr[i + 1] : beatHwr[i];
+    beatEnv[i] = 0.2 * a + 0.6 * b + 0.2 * c;
   }
+
+  normalizeByPercentile(onsetEnv, 0.99, 1.8);
+  normalizeByPercentile(beatEnv, 0.99, 1.8);
+
+  // Smooth macro energy over ~2.5s window (distinguishes verse vs chorus/drop)
+  const macroHalfWin = Math.max(4, Math.round(1.25 / hopSec));
+  const macroEnergy = movingAverage(rawRms, macroHalfWin);
+  normalizeByPercentile(macroEnergy, 0.92, 1.0);
 
   // Smooth sustain energy over ~90ms
   const sustainHalfWin = Math.max(1, Math.round(0.045 / hopSec));
   const sustainEnergy = movingAverage(sustainRaw, sustainHalfWin);
-  normalizeByPercentile(sustainEnergy, 0.97);
+  normalizeByPercentile(sustainEnergy, 0.97, 1.0);
 
-  // Smooth roll flux over ~180ms to spot snare rolls and rapid build-ups
+  // Smooth roll flux over ~180ms for snare rolls / build-ups
   const rollHalfWin = Math.max(2, Math.round(0.09 / hopSec));
-  const rollFlux = movingAverage(rollRaw, rollHalfWin);
-  normalizeByPercentile(rollFlux, 0.98);
+  const rollFlux = movingAverage(rawRoll, rollHalfWin);
+  normalizeByPercentile(rollFlux, 0.98, 1.2);
 
   if (onProgress) onProgress(1);
 
   return {
     frameCount,
     hopSec,
+    frameOffsetSec,
     duration,
     subKick,
     bass,
@@ -297,11 +483,15 @@ export function analyzeAudioFeatures(
     lead,
     air,
     onsetEnv,
-    kickMidEnv,
-    macroEnergy: macroRaw,
+    beatEnv,
+    macroEnergy,
     centroid,
     flatness,
     sustainEnergy,
     rollFlux,
   };
+}
+
+function grpIsTonal(group: number): boolean {
+  return group === 1 || group === 2 || group === 3;
 }

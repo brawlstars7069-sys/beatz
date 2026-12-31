@@ -11,6 +11,7 @@ export class AudioEngine {
   private sfxGain: GainNode | null = null;
   private freqData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
 
+  private sfxNoiseBuffer: AudioBuffer | null = null;
   private sourceNode: AudioBufferSourceNode | null = null;
   private activeBuffer: AudioBuffer | null = null;
   private isPlaying = false;
@@ -37,6 +38,17 @@ export class AudioEngine {
       this.masterGain.connect(this.analyser);
       this.analyser.connect(this.ctx.destination);
       this.sfxGain.connect(this.ctx.destination);
+
+      // Pre-build short noise burst buffer for neutral micro-percussion hit ticks
+      const nLen = Math.floor(this.ctx.sampleRate * 0.03);
+      const nBuf = this.ctx.createBuffer(1, nLen, this.ctx.sampleRate);
+      const ch = nBuf.getChannelData(0);
+      let s = 0x517cc1b7;
+      for (let i = 0; i < nLen; i++) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        ch[i] = (s / 4294967296) * 2 - 1;
+      }
+      this.sfxNoiseBuffer = nBuf;
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -128,10 +140,18 @@ export class AudioEngine {
     }
   }
 
+  public getOutputLatencySec(): number {
+    if (!this.ctx) return 0;
+    const extended = this.ctx as AudioContext & { outputLatency?: number };
+    const total = (this.ctx.baseLatency || 0) + (extended.outputLatency || 0);
+    return Math.min(0.25, Math.max(0, Number.isFinite(total) ? total : 0));
+  }
+
   public getCurrentTime(): number {
     if (!this.ctx) return 0;
     if (!this.isPlaying) return this.pausedOffset;
-    return Math.max(0, this.ctx.currentTime - this.startCtxTime);
+    const raw = this.ctx.currentTime - this.startCtxTime - this.getOutputLatencySec();
+    return Math.max(0, raw);
   }
 
   public getPlaying(): boolean {
@@ -167,19 +187,37 @@ export class AudioEngine {
     const ctx = this.ctx;
     if (!ctx || !this.sfxGain || ctx.state !== 'running') return;
     const now = ctx.currentTime;
+
+    // Pitch-neutral crisp micro-percussion tick (never clashes out-of-key with songs)
+    if (this.sfxNoiseBuffer) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.sfxNoiseBuffer;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'bandpass';
+      hp.frequency.setValueAtTime(isPerfect ? 3600 : 2400, now);
+      hp.Q.setValueAtTime(1.8, now);
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(isPerfect ? 0.14 : 0.09, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.02);
+      src.connect(hp);
+      hp.connect(ng);
+      ng.connect(this.sfxGain);
+      src.start(now);
+      src.stop(now + 0.025);
+    }
+
+    // Subtle soft woody click body (18 ms)
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
-    osc.type = isPerfect ? 'square' : 'triangle';
-    const baseFreq = isPerfect ? 880 : 620;
-    osc.frequency.setValueAtTime(baseFreq, now);
-    osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.35, now + 0.045);
-
-    g.gain.setValueAtTime(isPerfect ? 0.12 : 0.08, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(isPerfect ? 260 : 190, now);
+    osc.frequency.exponentialRampToValueAtTime(95, now + 0.018);
+    g.gain.setValueAtTime(isPerfect ? 0.07 : 0.05, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
     osc.connect(g);
     g.connect(this.sfxGain);
     osc.start(now);
-    osc.stop(now + 0.07);
+    osc.stop(now + 0.026);
   }
 
   public playComboTapSfx(step: number): void {

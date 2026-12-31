@@ -21,6 +21,8 @@ export interface Chart {
   difficulty: Difficulty;
   bpm: number;
   beatOffset: number;
+  /** Exact DP-tracked beat timestamps (seconds) across the track. */
+  beats: number[];
   duration: number;
   events: ChartEvent[];
   /** Normalized macro energy curve (sampled every sampleHopSec) for background reactivity. */
@@ -31,7 +33,7 @@ export interface Chart {
 export interface Settings {
   keybinds: [string, string, string, string];
   volume: number; // 0..1
-  audioOffsetMs: number; // -150..+150
+  audioOffsetMs: number; // -200..+200
   reducedEffects: boolean;
 }
 

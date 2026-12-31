@@ -1,190 +1,328 @@
-import type { Difficulty } from '../types/game';
-
-export interface TempoEstimate {
+export interface BeatTrackResult {
   bpm: number;
-  beatOffset: number; // phase offset in seconds within [0, beatPeriod)
   beatPeriod: number;
+  beatOffset: number;
+  /** Exact DP-tracked beat timestamps (seconds), sorted ascending. */
+  beats: number[];
+  /** Index mod 4 representing the strongest 4/4 downbeat phase. */
+  downbeatPhase: number;
   confidence: number;
 }
 
-const MIN_BPM = 75;
-const MAX_BPM = 185;
-const PREFERRED_BPM = 120;
-const TEMPO_PRIOR_SIGMA = 0.28; // log-space Gaussian width
+const MIN_BPM = 65;
+const MAX_BPM = 195;
+const PREFERRED_BPM = 118;
+const TEMPO_PRIOR_SIGMA = 0.36;
+const DP_ALPHA = 180; // Ellis (2007) tempo transition stiffness
+
+function logNormalPrior(bpm: number): number {
+  const logDist = Math.log2(bpm / PREFERRED_BPM);
+  return Math.exp(-(logDist * logDist) / (2 * TEMPO_PRIOR_SIGMA * TEMPO_PRIOR_SIGMA));
+}
+
+function parabolicOffset(ym1: number, y0: number, yp1: number): number {
+  const denom = ym1 - 2 * y0 + yp1;
+  if (Math.abs(denom) < 1e-9) return 0;
+  return Math.max(-0.5, Math.min(0.5, 0.5 * (ym1 - yp1) / denom));
+}
 
 /**
- * Estimates BPM using autocorrelation + perceptual tempo prior + octave check,
- * then sweeps phase offset against kick/mid onset energy to lock beat 1 accurately.
+ * High-precision tempo estimation (< 0.05 BPM accuracy) via unbiased autocorrelation,
+ * comb-filter harmonic reinforcement, 3-point parabolic interpolation, and octave check.
  */
-export function estimateTempoAndPhase(
-  onsetEnv: Float32Array,
-  kickMidEnv: Float32Array,
+export function estimateTempo(
+  beatEnv: Float32Array,
+  subKick: Float32Array,
   hopSec: number,
-): TempoEstimate {
-  const n = onsetEnv.length;
-  const fallbackPeriod = 60 / 120;
-  if (n < 32) {
-    return { bpm: 120, beatOffset: 0, beatPeriod: fallbackPeriod, confidence: 0 };
-  }
+): { bpm: number; confidence: number } {
+  const n = beatEnv.length;
+  if (n < 48) return { bpm: 120, confidence: 0 };
 
-  // Zero-mean envelope for clean autocorrelation
-  let mean = 0;
-  for (let i = 0; i < n; i++) mean += onsetEnv[i];
-  mean /= n;
+  const minLag = Math.max(4, Math.floor((60 / MAX_BPM) / hopSec));
+  const maxLag = Math.min(Math.floor(n * 0.4), Math.ceil((60 / MIN_BPM) / hopSec) + 2);
+  const acLen = Math.min(n - 2, maxLag * 4 + 4);
 
-  const centered = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const v = onsetEnv[i] - mean;
-    centered[i] = v > 0 ? v : v * 0.35;
-  }
-
-  const maxLag = Math.min(n - 4, Math.ceil((60 / MIN_BPM) / hopSec) + 2);
-  const minLag = Math.max(4, Math.floor((60 / MAX_BPM) / hopSec) - 2);
-
-  // Compute normalized autocorrelation for lags covering [minLag..maxLag*2]
-  const acLen = Math.min(n - 2, maxLag * 2 + 2);
-  const ac = new Float32Array(acLen);
-  // Limit summation window to at most ~90s for speed on long tracks
-  const evalLen = Math.min(n, Math.round(90 / hopSec));
+  // Use up to 110s centered on the track for speed on very long songs
+  const evalLen = Math.min(n, Math.round(110 / hopSec));
   const startIdx = Math.max(0, Math.floor((n - evalLen) / 2));
 
-  for (let lag = Math.max(1, Math.floor(minLag * 0.5)); lag < acLen; lag++) {
-    let sum = 0;
-    let count = 0;
-    const end = Math.min(startIdx + evalLen, n - lag);
-    for (let i = startIdx; i < end; i++) {
-      sum += centered[i] * centered[i + lag];
-      count++;
-    }
-    ac[lag] = count > 0 ? Math.max(0, sum / count) : 0;
+  // Unbiased autocorrelation (mean-subtracted positive emphasis)
+  let mean = 0;
+  for (let i = startIdx; i < startIdx + evalLen; i++) mean += beatEnv[i];
+  mean /= Math.max(1, evalLen);
+
+  const sig = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = beatEnv[i] - mean * 0.65;
+    sig[i] = v > 0 ? v : 0;
   }
 
-  const sampleAc = (lagFloat: number): number => {
+  const ac = new Float32Array(acLen);
+  const acKick = new Float32Array(Math.min(acLen, maxLag * 2 + 4));
+
+  for (let lag = Math.max(2, Math.floor(minLag * 0.5)); lag < acLen; lag++) {
+    let sum = 0;
+    let sumK = 0;
+    const end = Math.min(startIdx + evalLen, n - lag);
+    const count = end - startIdx;
+    if (count <= 0) break;
+    const doKick = lag < acKick.length;
+    for (let i = startIdx; i < end; i++) {
+      sum += sig[i] * sig[i + lag];
+      if (doKick) sumK += subKick[i] * subKick[i + lag];
+    }
+    ac[lag] = sum / count;
+    if (doKick) acKick[lag] = sumK / count;
+  }
+
+  const sampleArr = (arr: Float32Array, lagFloat: number): number => {
     const idx = Math.floor(lagFloat);
-    if (idx < 1 || idx >= acLen - 1) return 0;
+    if (idx < 1 || idx >= arr.length - 1) return 0;
     const frac = lagFloat - idx;
-    return ac[idx] * (1 - frac) + ac[idx + 1] * frac;
+    return arr[idx] * (1 - frac) + arr[idx + 1] * frac;
   };
 
-  let bestBpm = 120;
+  // Comb-filter scoring directly per integer lag for crisp peak interpolation
+  const comb = new Float32Array(maxLag + 2);
+  let bestLag = Math.round((60 / 120) / hopSec);
   let bestScore = -1;
-  let secondBest = 0;
+  let secondScore = 0;
 
-  for (let bpm = MIN_BPM; bpm <= MAX_BPM; bpm += 0.5) {
-    const lag = (60 / bpm) / hopSec;
-    if (lag >= acLen - 2) continue;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    const bpm = 60 / (lag * hopSec);
+    if (bpm < MIN_BPM || bpm > MAX_BPM) continue;
 
-    // Comb-style harmonic reinforcement (1x beat + 2x bar + 0.5x half-beat)
-    const s1 = sampleAc(lag);
-    const s2 = sampleAc(lag * 2);
-    const sHalf = sampleAc(lag * 0.5);
-    const raw = s1 + 0.45 * s2 + 0.18 * sHalf;
-
-    // Log-normal perceptual prior centered at 120 BPM to prevent 70 vs 140 octave flips
-    const logDist = Math.log2(bpm / PREFERRED_BPM);
-    const prior = Math.exp(-(logDist * logDist) / (2 * TEMPO_PRIOR_SIGMA * TEMPO_PRIOR_SIGMA));
-    const score = raw * (0.55 + 0.45 * prior);
+    const raw =
+      1.0 * sampleArr(ac, lag) +
+      0.55 * sampleArr(ac, lag * 2) +
+      0.28 * sampleArr(ac, lag * 3) +
+      0.18 * sampleArr(ac, lag * 4);
+    const kickBoost = 1 + 0.25 * Math.min(1, sampleArr(acKick, lag) / Math.max(1e-5, acKick[lag] + 0.05));
+    const prior = logNormalPrior(bpm);
+    const score = raw * kickBoost * (0.45 + 0.55 * prior);
+    comb[lag] = score;
 
     if (score > bestScore) {
-      secondBest = bestScore;
+      secondScore = bestScore;
       bestScore = score;
-      bestBpm = bpm;
-    } else if (score > secondBest) {
-      secondBest = score;
+      bestLag = lag;
+    } else if (score > secondScore && Math.abs(lag - bestLag) > 3) {
+      secondScore = score;
     }
   }
 
-  // Octave disambiguation check: if double/half tempo has strong peak near 100-150 BPM
-  const candidates = [bestBpm * 0.5, bestBpm, bestBpm * 2].filter(
+  // 3-point parabolic refinement around best integer lag for < 0.05 BPM precision
+  let refinedLag = bestLag;
+  if (bestLag > minLag && bestLag < maxLag) {
+    refinedLag = bestLag + parabolicOffset(comb[bestLag - 1], comb[bestLag], comb[bestLag + 1]);
+  }
+  const primaryBpm = 60 / (refinedLag * hopSec);
+
+  // Octave disambiguation (0.5x, 1x, 2x)
+  const octaveCandidates = [primaryBpm * 0.5, primaryBpm, primaryBpm * 2].filter(
     (b) => b >= MIN_BPM && b <= MAX_BPM,
   );
-  let finalBpm = bestBpm;
-  let bestFinal = -1;
-  for (const bpm of candidates) {
-    const lag = (60 / bpm) / hopSec;
-    const harmonic = sampleAc(lag) + 0.4 * sampleAc(lag * 2);
-    const logDist = Math.log2(bpm / PREFERRED_BPM);
-    const prior = Math.exp(-(logDist * logDist) / (2 * TEMPO_PRIOR_SIGMA * TEMPO_PRIOR_SIGMA));
-    const weighted = harmonic * (0.48 + 0.52 * prior);
-    if (weighted > bestFinal) {
-      bestFinal = weighted;
-      finalBpm = bpm;
+  let finalBpm = primaryBpm;
+  let bestOctScore = -1;
+
+  for (const candBpm of octaveCandidates) {
+    const lag = (60 / candBpm) / hopSec;
+    const harmonic =
+      sampleArr(ac, lag) +
+      0.5 * sampleArr(ac, lag * 2) +
+      0.22 * sampleArr(ac, lag * 3) +
+      0.25 * sampleArr(acKick, lag);
+    const prior = logNormalPrior(candBpm);
+    const sc = harmonic * (0.42 + 0.58 * prior);
+    if (sc > bestOctScore) {
+      bestOctScore = sc;
+      finalBpm = candBpm;
     }
   }
 
-  const beatPeriod = 60 / finalBpm;
-
-  // --- Phase alignment sweep ---
-  const phaseSteps = 64;
-  const sigmaSec = Math.min(0.045, beatPeriod * 0.1);
-  let bestPhase = 0;
-  let bestPhaseScore = -1;
-
-  // Use middle-to-full active range of kickMidEnv for clean lock
-  const trackDur = n * hopSec;
-  for (let p = 0; p < phaseSteps; p++) {
-    const phase = (p / phaseSteps) * beatPeriod;
-    let score = 0;
-    let beatsChecked = 0;
-    for (let t = phase; t < trackDur - hopSec; t += beatPeriod) {
-      const centerFrame = Math.round(t / hopSec);
-      const winFrames = Math.max(1, Math.round((sigmaSec * 2) / hopSec));
-      let localMax = 0;
-      for (let d = -winFrames; d <= winFrames; d++) {
-        const idx = centerFrame + d;
-        if (idx >= 0 && idx < n) {
-          const dt = idx * hopSec - t;
-          const w = Math.exp(-(dt * dt) / (2 * sigmaSec * sigmaSec));
-          const val = kickMidEnv[idx] * w;
-          if (val > localMax) localMax = val;
-        }
-      }
-      score += localMax;
-      beatsChecked++;
-    }
-    const avgScore = beatsChecked > 0 ? score / beatsChecked : 0;
-    if (avgScore > bestPhaseScore) {
-      bestPhaseScore = avgScore;
-      bestPhase = phase;
+  // Local fine refinement around chosen octave (±0.6 BPM in 0.05 BPM steps)
+  let fineBpm = finalBpm;
+  let fineBest = -1;
+  for (let b = Math.max(MIN_BPM, finalBpm - 0.6); b <= Math.min(MAX_BPM, finalBpm + 0.6); b += 0.05) {
+    const lag = (60 / b) / hopSec;
+    const raw =
+      sampleArr(ac, lag) +
+      0.55 * sampleArr(ac, lag * 2) +
+      0.28 * sampleArr(ac, lag * 3) +
+      0.18 * sampleArr(ac, lag * 4);
+    if (raw > fineBest) {
+      fineBest = raw;
+      fineBpm = b;
     }
   }
 
-  const confidence = bestScore > 0
-    ? Math.min(1, Math.max(0, (bestScore - secondBest * 0.5) / bestScore))
-    : 0;
+  const confidence =
+    bestScore > 0 ? Math.min(1, Math.max(0, (bestScore - secondScore * 0.5) / bestScore)) : 0;
 
   return {
-    bpm: Math.round(finalBpm * 2) / 2,
-    beatOffset: bestPhase,
-    beatPeriod,
+    bpm: Math.round(fineBpm * 20) / 20, // 0.05 BPM precision
     confidence,
   };
 }
 
 /**
- * Soft magnetic quantization to the phase-locked musical grid.
- * Events within ±35ms snap exactly to the grid; strong syncopations stay untouched.
+ * Daniel Ellis (2007) Dynamic Programming Beat Tracker.
+ * Stays rock-steady through breakdowns while tracking live tempo drift and exact beat phase.
  */
-export function snapTimeToGrid(
-  time: number,
-  tempo: TempoEstimate,
-  difficulty: Difficulty,
-  snapToleranceSec = 0.035,
-): number {
-  const subdivisions = difficulty === 'easy' ? [1] : difficulty === 'normal' ? [2] : [4, 3];
-  let bestTime = time;
-  let bestErr = snapToleranceSec;
+export function trackBeatsDP(
+  beatEnv: Float32Array,
+  subKick: Float32Array,
+  mid: Float32Array,
+  macroEnergy: Float32Array,
+  hopSec: number,
+  frameOffsetSec: number,
+  duration: number,
+): BeatTrackResult {
+  const { bpm, confidence } = estimateTempo(beatEnv, subKick, hopSec);
+  const beatPeriod = 60 / bpm;
+  const periodFrames = beatPeriod / hopSec;
+  const n = beatEnv.length;
 
-  for (const sub of subdivisions) {
-    const step = tempo.beatPeriod / sub;
-    const idx = Math.round((time - tempo.beatOffset) / step);
-    const snapped = tempo.beatOffset + idx * step;
-    const err = Math.abs(time - snapped);
-    if (err <= bestErr) {
-      bestErr = err;
-      bestTime = snapped;
+  if (n < Math.max(16, Math.round(periodFrames * 2))) {
+    const beats: number[] = [];
+    for (let t = 0; t < duration; t += beatPeriod) beats.push(t);
+    return { bpm, beatPeriod, beatOffset: 0, beats, downbeatPhase: 0, confidence: 0 };
+  }
+
+  // Slightly smoothed pulse curve for DP alignment
+  const localPulse = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = i > 0 ? beatEnv[i - 1] : beatEnv[i];
+    const b = beatEnv[i];
+    const c = i + 1 < n ? beatEnv[i + 1] : beatEnv[i];
+    localPulse[i] = 0.15 * a + 0.7 * b + 0.15 * c;
+  }
+
+  const minTau = Math.max(2, Math.round(0.65 * periodFrames));
+  const maxTau = Math.max(minTau + 1, Math.round(1.5 * periodFrames));
+  const penalty = new Float32Array(maxTau + 1);
+  for (let tau = minTau; tau <= maxTau; tau++) {
+    const ratio = Math.log(tau / periodFrames);
+    penalty[tau] = DP_ALPHA * ratio * ratio;
+  }
+
+  const cumScore = new Float32Array(n);
+  const backlink = new Int32Array(n);
+  backlink.fill(-1);
+
+  for (let t = 0; t < n; t++) {
+    let bestPrev = -1;
+    let bestVal = -Infinity;
+    const loTau = Math.min(t, maxTau);
+
+    for (let tau = minTau; tau <= loTau; tau++) {
+      const prevIdx = t - tau;
+      const val = cumScore[prevIdx] - penalty[tau];
+      if (val > bestVal) {
+        bestVal = val;
+        bestPrev = prevIdx;
+      }
+    }
+
+    if (bestPrev >= 0 && bestVal > 0) {
+      cumScore[t] = localPulse[t] + bestVal;
+      backlink[t] = bestPrev;
+    } else {
+      cumScore[t] = localPulse[t];
+      backlink[t] = -1;
     }
   }
 
-  return Math.max(0, bestTime);
+  // Find last active audio frame so silent fade-out doesn't shift the end backtrack
+  let lastActive = n - 1;
+  while (lastActive > Math.round(periodFrames * 2) && macroEnergy[lastActive] < 0.05) {
+    lastActive--;
+  }
+
+  const searchStart = Math.max(0, lastActive - Math.round(1.5 * periodFrames));
+  let endFrame = lastActive;
+  let maxEndScore = -Infinity;
+  for (let t = searchStart; t <= lastActive; t++) {
+    if (cumScore[t] > maxEndScore) {
+      maxEndScore = cumScore[t];
+      endFrame = t;
+    }
+  }
+
+  // Backtrack beat frame indices
+  const beatFrames: number[] = [];
+  let cur = endFrame;
+  while (cur >= 0) {
+    beatFrames.push(cur);
+    cur = backlink[cur];
+  }
+  beatFrames.reverse();
+
+  // Sub-frame peak refinement (±2 frames parabolic snap onto true transient peak)
+  const refinedBeats: number[] = [];
+  for (const bf of beatFrames) {
+    let peakF = bf;
+    let peakV = beatEnv[bf];
+    for (let d = -2; d <= 2; d++) {
+      const idx = bf + d;
+      if (idx >= 0 && idx < n && beatEnv[idx] > peakV) {
+        peakV = beatEnv[idx];
+        peakF = idx;
+      }
+    }
+
+    let fracFrame = bf;
+    if (peakV > 0.12 && peakV >= beatEnv[bf] * 1.05) {
+      fracFrame = peakF;
+    }
+    if (fracFrame > 0 && fracFrame < n - 1 && beatEnv[fracFrame] > 0.08) {
+      fracFrame += parabolicOffset(beatEnv[fracFrame - 1], beatEnv[fracFrame], beatEnv[fracFrame + 1]);
+    }
+    const tSec = Math.max(0, fracFrame * hopSec + frameOffsetSec);
+    if (tSec <= duration) {
+      refinedBeats.push(tSec);
+    }
+  }
+
+  // Ensure monotonic spacing and extrapolate evenly to cover quiet intro / outro
+  const beats: number[] = [];
+  for (const bt of refinedBeats) {
+    if (beats.length === 0 || bt - beats[beats.length - 1] >= beatPeriod * 0.45) {
+      beats.push(bt);
+    }
+  }
+
+  if (beats.length === 0) {
+    for (let t = 0; t < duration; t += beatPeriod) beats.push(t);
+  } else {
+    while (beats[0] - beatPeriod >= 0) {
+      beats.unshift(beats[0] - beatPeriod);
+    }
+    while (beats[beats.length - 1] + beatPeriod <= duration) {
+      beats.push(beats[beats.length - 1] + beatPeriod);
+    }
+  }
+
+  // Detect 4/4 downbeat phase by scoring kick + mid energy across phase ∈ {0,1,2,3}
+  const phaseScores = [0, 0, 0, 0];
+  for (let k = 0; k < beats.length; k++) {
+    const f = Math.round((beats[k] - frameOffsetSec) / hopSec);
+    if (f >= 0 && f < n) {
+      phaseScores[k % 4] += subKick[f] * 1.2 + mid[f] * 0.7;
+    }
+  }
+  let downbeatPhase = 0;
+  for (let p = 1; p < 4; p++) {
+    if (phaseScores[p] > phaseScores[downbeatPhase]) downbeatPhase = p;
+  }
+
+  const beatOffset = beats.length > 0 ? beats[0] % beatPeriod : 0;
+  return {
+    bpm,
+    beatPeriod,
+    beatOffset,
+    beats,
+    downbeatPhase,
+    confidence,
+  };
 }

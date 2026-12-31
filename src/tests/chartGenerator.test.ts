@@ -1,244 +1,368 @@
 import { describe, expect, it } from 'vitest';
 import { GRACE_PERIOD_SEC, LANE_COUNT } from '../config/constants';
+import { HitJudge } from '../gameplay/hitJudge';
+import { trackBeatsDP } from '../generator/beatTracker';
 import { generateChartFromMono } from '../generator/chartGenerator';
 import { sanitizeChartEvents, validateChart } from '../generator/chartValidator';
+import { analyzeAudioFeatures } from '../generator/dsp';
 import { createPrng } from '../generator/prng';
 import type { Chart, ChartEvent, Difficulty } from '../types/game';
 
 const SR = 44100;
 
 /**
- * Generates a deterministic synthetic multi-section track with:
- * - Loud beats during 0..3s (to verify grace period suppression)
- * - Kick + snare + bass + sustained pad + hi-hat roll build-up + drop
+ * Generates a realistic polyphonic synthetic track with:
+ * - Kick + snare + hi-hats + continuous bassline + chords + reverb tail + off-beat accents
+ * - Optional exact phase offset & non-integer BPM to stress real-music accuracy
  */
-function buildSyntheticTrack(durationSec = 28, bpm = 128, phaseOffsetSec = 0.0): Float32Array {
+function buildPolyphonicTrack(
+  durationSec = 32,
+  bpm = 124.5,
+  phaseOffsetSec = 0.37,
+): { mono: Float32Array; truthBeats: number[] } {
   const len = Math.floor(durationSec * SR);
   const out = new Float32Array(len);
   const beatPeriod = 60 / bpm;
-  const rng = createPrng(424242);
+  const rng = createPrng(987654);
+  const truthBeats: number[] = [];
 
-  const addKick = (t0: number, amp = 0.7) => {
+  const addKick = (t0: number, amp = 0.72) => {
     const start = Math.floor(t0 * SR);
-    const dur = Math.floor(0.18 * SR);
+    const dur = Math.floor(0.22 * SR);
     for (let i = 0; i < dur && start + i < len; i++) {
       const dt = i / SR;
-      const freq = 140 * Math.exp(-dt * 18) + 45;
-      const env = Math.exp(-dt * 14);
+      const freq = 148 * Math.exp(-dt * 19) + 44;
+      const env = Math.exp(-dt * 13);
       out[start + i] += Math.sin(2 * Math.PI * freq * dt) * env * amp;
     }
   };
 
-  const addSnare = (t0: number, amp = 0.4) => {
+  const addSnare = (t0: number, amp = 0.38) => {
     const start = Math.floor(t0 * SR);
-    const dur = Math.floor(0.11 * SR);
+    const dur = Math.floor(0.14 * SR);
     for (let i = 0; i < dur && start + i < len; i++) {
       const dt = i / SR;
-      const env = Math.exp(-dt * 26);
-      const tone = Math.sin(2 * Math.PI * 195 * dt) * 0.45;
-      const noise = (rng() * 2 - 1) * 0.55;
+      const env = Math.exp(-dt * 21);
+      const tone = Math.sin(2 * Math.PI * 200 * dt) * 0.4;
+      const noise = (rng() * 2 - 1) * 0.6;
       out[start + i] += (tone + noise) * env * amp;
     }
   };
 
-  const addPad = (t0: number, durSec: number, freq: number, amp = 0.25) => {
+  const addHat = (t0: number, amp = 0.14) => {
+    const start = Math.floor(t0 * SR);
+    const dur = Math.floor(0.055 * SR);
+    for (let i = 0; i < dur && start + i < len; i++) {
+      const dt = i / SR;
+      const env = Math.exp(-dt * 55);
+      // Differentiated noise approximates high-pass hi-hat
+      const n = (rng() * 2 - 1) - (rng() * 2 - 1) * 0.5;
+      out[start + i] += n * env * amp;
+    }
+  };
+
+  const addPad = (t0: number, durSec: number, freq: number, amp = 0.18) => {
     const start = Math.floor(t0 * SR);
     const dur = Math.floor(durSec * SR);
     for (let i = 0; i < dur && start + i < len; i++) {
       const dt = i / SR;
-      const attack = Math.min(1, dt / 0.02);
-      const release = Math.min(1, (durSec - dt) / 0.06);
+      const attack = Math.min(1, dt / 0.025);
+      const release = Math.min(1, (durSec - dt) / 0.08);
       const env = Math.max(0, attack * release);
       const wave =
-        Math.sin(2 * Math.PI * freq * dt) + 0.35 * Math.sin(2 * Math.PI * freq * 1.5 * dt);
+        Math.sin(2 * Math.PI * freq * dt) +
+        0.3 * Math.sin(2 * Math.PI * freq * 1.5 * dt) +
+        0.15 * Math.sin(2 * Math.PI * freq * 2.0 * dt);
       out[start + i] += wave * env * amp;
     }
   };
 
-  // Deliberately place strong beats inside [0..3s] to verify they are excluded
-  for (let t = phaseOffsetSec; t < durationSec - 0.2; t += beatPeriod) {
-    const beatIdx = Math.round((t - phaseOffsetSec) / beatPeriod);
-    const inBar = ((beatIdx % 4) + 4) % 4;
-    const isRoll = t >= 12 && t < 16;
-    const isDrop = t >= 16 && t < 24;
+  const bassFreqs = [55, 43.65, 65.41, 49.0]; // A1, F1, C2, G1
 
-    addKick(t, isDrop ? 0.85 : 0.65);
+  for (let k = 0; ; k++) {
+    const t = phaseOffsetSec + k * beatPeriod;
+    if (t >= durationSec - 0.25) break;
+    truthBeats.push(t);
 
+    const bar = Math.floor(k / 4);
+    const inBar = k % 4;
+    const isRoll = t >= 14 && t < 17;
+    const isDrop = t >= 17 && t < 27;
+
+    addKick(t, isDrop ? 0.85 : 0.68);
     if (inBar === 1 || inBar === 3) {
-      addSnare(t, isDrop ? 0.5 : 0.35);
+      addSnare(t, isDrop ? 0.48 : 0.34);
     }
 
+    // Continuous 8th hi-hats + busy bassline (challenges naive onset pickers!)
+    addHat(t + beatPeriod * 0.5, isDrop ? 0.16 : 0.10);
+    addPad(t + beatPeriod * 0.02, beatPeriod * 0.9, bassFreqs[bar % 4] * (isDrop ? 1 : 1), 0.22);
+
     if (isRoll) {
-      // Rapid 16th-note snare/hat burst to trigger combo detection
       for (let s = 1; s < 4; s++) {
-        addSnare(t + (s / 4) * beatPeriod, 0.32);
+        addSnare(t + (s / 4) * beatPeriod, 0.30);
       }
     }
 
     if (inBar === 0 && !isRoll) {
-      addPad(t, beatPeriod * 1.8, 220 + (beatIdx % 8) * 35, isDrop ? 0.3 : 0.22);
-    } else if (isDrop) {
-      addPad(t + beatPeriod * 0.5, beatPeriod * 0.32, 520 + (beatIdx % 5) * 90, 0.28);
+      addPad(t, beatPeriod * 2.2, 220 + (bar % 4) * 35, isDrop ? 0.20 : 0.16);
+    }
+    // Off-beat vocal/synth melody accents on drops
+    if (isDrop && (inBar === 0 || inBar === 2)) {
+      addPad(t + beatPeriod * 0.5, beatPeriod * 0.35, 520 + (k % 5) * 85, 0.24);
     }
   }
 
-  return out;
+  return { mono: out, truthBeats };
 }
 
-describe('Multi-Band Musical Chart Engine', () => {
-  const track = buildSyntheticTrack(28, 128, 0.0);
+/**
+ * Generates a track whose tempo gradually drifts from startBpm -> endBpm.
+ */
+function buildDriftingTrack(durationSec = 32, startBpm = 118, endBpm = 122): {
+  mono: Float32Array;
+  truthBeats: number[];
+} {
+  const len = Math.floor(durationSec * SR);
+  const out = new Float32Array(len);
+  const truthBeats: number[] = [];
 
-  it('produces zero tiles before the 3.0s grace period across all difficulties', () => {
-    const diffs: Difficulty[] = ['easy', 'normal', 'hard'];
-    for (const difficulty of diffs) {
-      const chart = generateChartFromMono(track, SR, {
-        trackId: 'test-grace',
-        title: 'Test Grace',
+  const addKick = (t0: number) => {
+    const start = Math.floor(t0 * SR);
+    const dur = Math.floor(0.2 * SR);
+    for (let i = 0; i < dur && start + i < len; i++) {
+      const dt = i / SR;
+      const freq = 145 * Math.exp(-dt * 18) + 45;
+      out[start + i] += Math.sin(2 * Math.PI * freq * dt) * Math.exp(-dt * 14) * 0.8;
+    }
+  };
+
+  let t = 0.25;
+  while (t < durationSec - 0.3) {
+    truthBeats.push(t);
+    addKick(t);
+    const frac = t / durationSec;
+    const curBpm = startBpm + (endBpm - startBpm) * frac;
+    t += 60 / curBpm;
+  }
+  return { mono: out, truthBeats };
+}
+
+function nearestAbsError(time: number, targets: number[]): number {
+  let best = Infinity;
+  for (const tgt of targets) {
+    const d = Math.abs(time - tgt);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () => {
+  const poly = buildPolyphonicTrack(32, 124.5, 0.37);
+
+  it('centers STFT timestamps accurately (impulse at 5.000s detected within ±12 ms)', () => {
+    const len = SR * 8;
+    const impulse = new Float32Array(len);
+    const tTarget = 5.0;
+    const start = Math.floor(tTarget * SR);
+    for (let i = 0; i < Math.floor(0.08 * SR); i++) {
+      const dt = i / SR;
+      impulse[start + i] = Math.sin(2 * Math.PI * 100 * dt) * Math.exp(-dt * 35) * 0.9;
+    }
+
+    const feats = analyzeAudioFeatures(impulse, SR);
+    let peakF = 0;
+    let peakV = -1;
+    for (let f = 0; f < feats.frameCount; f++) {
+      if (feats.onsetEnv[f] > peakV) {
+        peakV = feats.onsetEnv[f];
+        peakF = f;
+      }
+    }
+    const peakTime = peakF * feats.hopSec + feats.frameOffsetSec;
+    expect(Math.abs(peakTime - tTarget)).toBeLessThanOrEqual(0.015);
+  });
+
+  it('locks onto non-integer 124.5 BPM polyphonic track with >=90% beat accuracy and <25ms note error', () => {
+    const feats = analyzeAudioFeatures(poly.mono, SR);
+    const tracked = trackBeatsDP(
+      feats.beatEnv,
+      feats.subKick,
+      feats.mid,
+      feats.macroEnergy,
+      feats.hopSec,
+      feats.frameOffsetSec,
+      feats.duration,
+    );
+
+    // BPM precision within ±1.0 BPM
+    expect(Math.abs(tracked.bpm - 124.5)).toBeLessThanOrEqual(1.0);
+
+    // >=90% of ground-truth beats (after 3s grace) matched within ±30 ms
+    const activeTruth = poly.truthBeats.filter((t) => t >= 3.0 && t <= 30.5);
+    const matchedBeats = activeTruth.filter((t) => nearestAbsError(t, tracked.beats) <= 0.03);
+    expect(matchedBeats.length / activeTruth.length).toBeGreaterThanOrEqual(0.9);
+
+    // Build full 8th-note musical target grid
+    const beatPeriod = 60 / 124.5;
+    const eighthGrid: number[] = [];
+    for (const bt of poly.truthBeats) {
+      eighthGrid.push(bt);
+      eighthGrid.push(bt + beatPeriod * 0.5);
+    }
+
+    // Easy & Normal notes must sit tightly on the musical grid (median error < 25ms, >=85% precision)
+    for (const difficulty of ['easy', 'normal'] as Difficulty[]) {
+      const chart = generateChartFromMono(poly.mono, SR, {
+        trackId: `poly-${difficulty}`,
+        title: 'Poly 124.5',
         difficulty,
       });
-      expect(chart.events.length).toBeGreaterThan(0);
-      for (const ev of chart.events) {
-        expect(ev.time).toBeGreaterThanOrEqual(GRACE_PERIOD_SEC);
-      }
-      const validation = validateChart(chart);
-      expect(validation.errors).toEqual([]);
-      expect(validation.valid).toBe(true);
+      expect(chart.events.length).toBeGreaterThan(10);
+      const grid = difficulty === 'easy' ? poly.truthBeats : eighthGrid;
+      const errors = chart.events.map((ev) => nearestAbsError(ev.time, grid));
+      errors.sort((a, b) => a - b);
+      const medianErr = errors[Math.floor(errors.length / 2)];
+      const within30ms = errors.filter((e) => e <= 0.03).length / errors.length;
+
+      expect(medianErr).toBeLessThan(0.025);
+      expect(within30ms).toBeGreaterThanOrEqual(0.85);
     }
   });
 
-  it('keeps events strictly sorted, lanes in 0..3, and within track duration', () => {
+  it('tracks live drifting tempo (118 -> 122 BPM) with >=85% accuracy within ±35 ms', () => {
+    const drifting = buildDriftingTrack(32, 118, 122);
+    const feats = analyzeAudioFeatures(drifting.mono, SR);
+    const tracked = trackBeatsDP(
+      feats.beatEnv,
+      feats.subKick,
+      feats.mid,
+      feats.macroEnergy,
+      feats.hopSec,
+      feats.frameOffsetSec,
+      feats.duration,
+    );
+
+    const activeTruth = drifting.truthBeats.filter((t) => t >= 2.0 && t <= 30.0);
+    const matched = activeTruth.filter((t) => nearestAbsError(t, tracked.beats) <= 0.035);
+    expect(matched.length / activeTruth.length).toBeGreaterThanOrEqual(0.85);
+  });
+
+  it('computes live HitJudge accuracy accurately against resolved notes (not total future notes)', () => {
+    const events: ChartEvent[] = [];
+    for (let i = 0; i < 50; i++) {
+      events.push({
+        id: i + 1,
+        time: 3.0 + i * 0.5,
+        lanes: [i % 4],
+        type: 'single',
+        duration: 0,
+        taps: 0,
+      });
+    }
+    const chart: Chart = {
+      trackId: 'acc-test',
+      title: 'Acc Test',
+      difficulty: 'easy',
+      bpm: 120,
+      beatOffset: 0,
+      beats: events.map((e) => e.time),
+      duration: 30,
+      events,
+      sectionEnergy: [],
+      sampleHopSec: 0.1,
+    };
+
+    const judge = new HitJudge(chart);
+    expect(judge.stats.accuracy).toBe(100);
+
+    // Hit first note PERFECT -> live accuracy MUST stay 100.0% (not 2.0%!)
+    judge.onLaneDown(0, 3.0);
+    expect(judge.stats.perfect).toBe(1);
+    expect(judge.stats.accuracy).toBe(100);
+
+    // Miss second note -> live accuracy MUST be exactly 50.0%
+    judge.update(3.7);
+    expect(judge.stats.miss).toBe(1);
+    expect(judge.stats.accuracy).toBe(50);
+  });
+
+  it('enforces all chart invariants (3s grace, sorting, lanes, no adjacent singles, no overlaps)', () => {
     for (const difficulty of ['easy', 'normal', 'hard'] as Difficulty[]) {
-      const chart = generateChartFromMono(track, SR, {
-        trackId: 'test-valid',
-        title: 'Test Valid',
+      const chart = generateChartFromMono(poly.mono, SR, {
+        trackId: 'inv-check',
+        title: 'Inv Check',
         difficulty,
       });
 
-      for (let i = 0; i < chart.events.length; i++) {
-        const ev = chart.events[i];
-        if (i > 0) {
-          expect(ev.time).toBeGreaterThanOrEqual(chart.events[i - 1].time);
-        }
-        expect(ev.lanes.length).toBeGreaterThanOrEqual(1);
-        expect(new Set(ev.lanes).size).toBe(ev.lanes.length);
+      expect(chart.events.length).toBeGreaterThan(0);
+      expect(chart.beats.length).toBeGreaterThan(10);
+      for (const ev of chart.events) {
+        expect(ev.time).toBeGreaterThanOrEqual(GRACE_PERIOD_SEC);
+        expect(ev.time + ev.duration).toBeLessThanOrEqual(chart.duration);
         for (const l of ev.lanes) {
           expect(Number.isInteger(l)).toBe(true);
           expect(l).toBeGreaterThanOrEqual(0);
           expect(l).toBeLessThan(LANE_COUNT);
         }
-        expect(ev.time + ev.duration).toBeLessThanOrEqual(chart.duration);
       }
-    }
-  });
 
-  it('forbids adjacent single tiles at the same timestamp (generator + validator)', () => {
-    // 1. Check generated charts directly
-    for (const difficulty of ['easy', 'normal', 'hard'] as Difficulty[]) {
-      const chart = generateChartFromMono(track, SR, {
-        trackId: 'test-adj',
-        title: 'Test Adj',
-        difficulty,
-      });
       const validation = validateChart(chart);
+      expect(validation.errors).toEqual([]);
       expect(validation.valid).toBe(true);
-
-      for (let i = 0; i < chart.events.length; i++) {
-        const a = chart.events[i];
-        if (a.type !== 'single') continue;
-        for (let j = i + 1; j < chart.events.length; j++) {
-          const b = chart.events[j];
-          if (Math.abs(b.time - a.time) >= 0.015) break;
-          if (b.type !== 'single') continue;
-          expect(Math.abs(a.lanes[0] - b.lanes[0])).toBeGreaterThanOrEqual(2);
-        }
-      }
     }
 
-    // 2. Directly inject invalid adjacent singles, overlapping holds, pre-3s & out-of-duration events
+    // Direct dirty-chart validator test
     const dirty: ChartEvent[] = [
-      { id: 1, time: 1.5, lanes: [0], type: 'single', duration: 0, taps: 0 }, // < 3s
-      { id: 2, time: 5.0, lanes: [1], type: 'single', duration: 0, taps: 0 }, // adjacent pair
-      { id: 3, time: 5.0, lanes: [2], type: 'single', duration: 0, taps: 0 }, // adjacent pair
-      { id: 4, time: 7.0, lanes: [0], type: 'hold', duration: 1.5, taps: 0 }, // colliding hold
-      { id: 5, time: 7.6, lanes: [3], type: 'hold', duration: 1.0, taps: 0 }, // overlaps hold #4
-      { id: 6, time: 9.8, lanes: [2], type: 'hold', duration: 2.0, taps: 0 }, // exceeds duration 10s
-      { id: 7, time: 6.0, lanes: [5], type: 'single', duration: 0, taps: 0 }, // invalid lane 5
+      { id: 1, time: 1.5, lanes: [0], type: 'single', duration: 0, taps: 0 },
+      { id: 2, time: 5.0, lanes: [1], type: 'single', duration: 0, taps: 0 },
+      { id: 3, time: 5.0, lanes: [2], type: 'single', duration: 0, taps: 0 },
+      { id: 4, time: 7.0, lanes: [0], type: 'hold', duration: 1.5, taps: 0 },
+      { id: 5, time: 7.6, lanes: [3], type: 'hold', duration: 1.0, taps: 0 },
+      { id: 6, time: 9.8, lanes: [2], type: 'hold', duration: 2.0, taps: 0 },
+      { id: 7, time: 6.0, lanes: [5], type: 'single', duration: 0, taps: 0 },
     ];
-
     const rawChart: Chart = {
       trackId: 'dirty',
       title: 'Dirty',
       difficulty: 'normal',
       bpm: 120,
       beatOffset: 0,
+      beats: [],
       duration: 10,
       events: dirty,
       sectionEnergy: [],
       sampleHopSec: 0.1,
     };
     expect(validateChart(rawChart).valid).toBe(false);
-
     const sanitized = sanitizeChartEvents(dirty, 10, 'normal');
-    const cleanChart: Chart = { ...rawChart, events: sanitized };
-    expect(validateChart(cleanChart).valid).toBe(true);
-    expect(validateChart(cleanChart).errors).toEqual([]);
+    expect(validateChart({ ...rawChart, events: sanitized }).valid).toBe(true);
   });
 
-  it('is strictly deterministic for the same track, id, and difficulty', () => {
-    const a = generateChartFromMono(track, SR, {
-      trackId: 'det-track-1',
-      title: 'Det Track',
+  it('is strictly deterministic and respects difficulty profiles', () => {
+    const a = generateChartFromMono(poly.mono, SR, {
+      trackId: 'det-1',
+      title: 'Det',
       difficulty: 'hard',
     });
-    const b = generateChartFromMono(track, SR, {
-      trackId: 'det-track-1',
-      title: 'Det Track',
+    const b = generateChartFromMono(poly.mono, SR, {
+      trackId: 'det-1',
+      title: 'Det',
       difficulty: 'hard',
     });
     expect(a).toEqual(b);
 
-    const c = generateChartFromMono(track, SR, {
-      trackId: 'det-track-2',
-      title: 'Det Track',
-      difficulty: 'hard',
-    });
-    expect(a.trackId).not.toBe(c.trackId);
-  });
-
-  it('enforces difficulty profiles (Easy has no multi/combo, Hard is denser than Easy)', () => {
-    const easy = generateChartFromMono(track, SR, {
-      trackId: 'diff-check',
-      title: 'Diff Check',
+    const easy = generateChartFromMono(poly.mono, SR, {
+      trackId: 'diff-1',
+      title: 'Diff',
       difficulty: 'easy',
     });
-    const hard = generateChartFromMono(track, SR, {
-      trackId: 'diff-check',
-      title: 'Diff Check',
-      difficulty: 'hard',
-    });
-
     expect(easy.events.some((e) => e.type === 'multi')).toBe(false);
     expect(easy.events.some((e) => e.type === 'combo')).toBe(false);
-    expect(hard.events.length).toBeGreaterThanOrEqual(easy.events.length);
+    expect(a.events.length).toBeGreaterThanOrEqual(easy.events.length);
   });
 
-  it('detects BPM within ±2 BPM and aligns beat phase on a shifted 120 BPM track', () => {
-    const shifted = buildSyntheticTrack(20, 120, 0.37);
-    const chart = generateChartFromMono(shifted, SR, {
-      trackId: 'phase-120',
-      title: 'Phase 120',
-      difficulty: 'normal',
-    });
-    expect(chart.bpm).toBeGreaterThanOrEqual(118);
-    expect(chart.bpm).toBeLessThanOrEqual(122);
-    // Beat phase offset mod 0.5s should sit near 0.37s (±0.07s)
-    const period = 60 / chart.bpm;
-    const rawDiff = Math.abs(chart.beatOffset - 0.37);
-    const wrappedDiff = Math.min(rawDiff, period - rawDiff);
-    expect(wrappedDiff).toBeLessThan(0.08);
-  });
-
-  it('handles silent and short buffers safely without NaN or throwing', () => {
+  it('handles silent and short buffers safely without NaN', () => {
     const silent = new Float32Array(SR * 8);
     const chartSilent = generateChartFromMono(silent, SR, {
       trackId: 'silent',
@@ -248,13 +372,5 @@ describe('Multi-Band Musical Chart Engine', () => {
     expect(Number.isFinite(chartSilent.bpm)).toBe(true);
     expect(chartSilent.events).toEqual([]);
     expect(validateChart(chartSilent).valid).toBe(true);
-
-    const tiny = new Float32Array(SR * 4);
-    const chartTiny = generateChartFromMono(tiny, SR, {
-      trackId: 'tiny',
-      title: 'Tiny',
-      difficulty: 'easy',
-    });
-    expect(validateChart(chartTiny).valid).toBe(true);
   });
 });

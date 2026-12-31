@@ -389,9 +389,26 @@ class BeatZApp {
       );
 
       const held = [0, 1, 2, 3].map((l) => this.inputManager.isLaneHeld(l));
-      const beatPeriod = 60 / Math.max(60, this.activeChart.bpm);
-      const beatPhase = ((rawTime - this.activeChart.beatOffset) % beatPeriod + beatPeriod) % beatPeriod;
-      const beatEnergy = Math.exp(-(beatPhase / beatPeriod) * 4.5);
+      let beatEnergy = 0;
+      const beats = this.activeChart.beats;
+      if (beats && beats.length > 0) {
+        // Binary search last beat <= judgedTime for exact beat pulse
+        let lo = 0;
+        let hi = beats.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (beats[mid] <= judgedTime) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        const prevBeat = hi >= 0 ? beats[hi] : beats[0];
+        const nextBeat = lo < beats.length ? beats[lo] : prevBeat + 60 / Math.max(60, this.activeChart.bpm);
+        const phase = Math.max(0, (judgedTime - prevBeat) / Math.max(0.1, nextBeat - prevBeat));
+        beatEnergy = Math.exp(-phase * 4.5);
+      } else {
+        const beatPeriod = 60 / Math.max(60, this.activeChart.bpm);
+        const beatPhase = ((rawTime - this.activeChart.beatOffset) % beatPeriod + beatPeriod) % beatPeriod;
+        beatEnergy = Math.exp(-(beatPhase / beatPeriod) * 4.5);
+      }
 
       this.highway.render(
         this.ctx,

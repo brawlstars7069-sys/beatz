@@ -39,7 +39,7 @@ export function loadSettings(): Settings {
 
     const audioOffsetMs =
       typeof parsed.audioOffsetMs === 'number' && Number.isFinite(parsed.audioOffsetMs)
-        ? Math.min(150, Math.max(-150, Math.round(parsed.audioOffsetMs)))
+        ? Math.min(200, Math.max(-200, Math.round(parsed.audioOffsetMs)))
         : defaults.audioOffsetMs;
 
     const reducedEffects =
