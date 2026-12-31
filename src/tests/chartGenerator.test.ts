@@ -401,7 +401,7 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     // 1. Slow same-sound snare repeat (every 0.26s, ~3.8 hits/s) -> ZERO combos, ordinary singles!
     const slowSame = new Float32Array(SR * 12);
     for (let t = 3.5; t < 10.5; t += 0.26) addSnareHit(slowSame, t);
-    for (const d of ['normal', 'hard', 'beatz'] as Difficulty[]) {
+    for (const d of ['normal', 'hard', 'beatz', 'beatz_plus'] as Difficulty[]) {
       const chart = generateChartFromMono(slowSame, SR, {
         trackId: `slow-same-${d}`,
         title: 'Slow Same',
@@ -477,31 +477,38 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     const normal = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'normal' });
     const hard = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'hard' });
     const beatz = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'beatz' });
+    const beatzPlus = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'beatz_plus' });
 
-    for (const c of [easy, normal, hard, beatz]) {
+    for (const c of [easy, normal, hard, beatz, beatzPlus]) {
       expect(validateChart(c).valid).toBe(true);
     }
 
-    // Playable average active NPS on BeatZ (<= 6.8 notes/sec) and strictly less cluttered than raw Hard
+    // Playable average active NPS on BeatZ (<= 6.8) and BeatZ+ (<= 9.6), with BeatZ+ strictly harder than BeatZ
     const activeDur = Math.max(1, beatz.duration - GRACE_PERIOD_SEC);
     expect(beatz.events.length / activeDur).toBeLessThanOrEqual(6.8);
     expect(beatz.events.length).toBeLessThanOrEqual(hard.events.length);
+    expect(beatzPlus.events.length).toBeGreaterThan(beatz.events.length);
+    expect(beatzPlus.events.length / activeDur).toBeLessThanOrEqual(9.6);
     expect(hard.events.length).toBeGreaterThanOrEqual(normal.events.length);
     expect(normal.events.length).toBeGreaterThan(easy.events.length);
 
-    // Every `multi` chord in BeatZ has clean breathing room (>= 0.17s) around adjacent notes
-    for (let i = 0; i < beatz.events.length; i++) {
-      const ev = beatz.events[i];
-      if (ev.type !== 'multi') continue;
-      if (i > 0) {
-        const prev = beatz.events[i - 1];
-        expect(ev.time - (prev.time + prev.duration)).toBeGreaterThanOrEqual(0.17);
+    // Every `multi` chord in BeatZ (>= 0.17s) and BeatZ+ (>= 0.12s) has clean breathing room
+    const checkChordAir = (chart: Chart, minGap: number) => {
+      for (let i = 0; i < chart.events.length; i++) {
+        const ev = chart.events[i];
+        if (ev.type !== 'multi') continue;
+        if (i > 0) {
+          const prev = chart.events[i - 1];
+          expect(ev.time - (prev.time + prev.duration)).toBeGreaterThanOrEqual(minGap);
+        }
+        if (i + 1 < chart.events.length) {
+          const next = chart.events[i + 1];
+          expect(next.time - ev.time).toBeGreaterThanOrEqual(minGap);
+        }
       }
-      if (i + 1 < beatz.events.length) {
-        const next = beatz.events[i + 1];
-        expect(next.time - ev.time).toBeGreaterThanOrEqual(0.17);
-      }
-    }
+    };
+    checkChordAir(beatz, 0.17);
+    checkChordAir(beatzPlus, 0.12);
 
     // Clean 124.5 BPM alignment + determinism for BeatZ
     const beatzCleanA = generateChartFromMono(poly.mono, SR, {
@@ -523,6 +530,15 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     }
     const errs = beatzCleanA.events.map((ev) => nearestAbsError(ev.time, eighthGrid)).sort((a, b) => a - b);
     expect(errs[Math.floor(errs.length / 2)]).toBeLessThan(0.025);
+
+    const beatzPlusClean = generateChartFromMono(poly.mono, SR, {
+      trackId: 'beatz-plus-clean',
+      title: 'BeatZ+ Clean',
+      difficulty: 'beatz_plus',
+    });
+    expect(validateChart(beatzPlusClean).valid).toBe(true);
+    const errsPlus = beatzPlusClean.events.map((ev) => nearestAbsError(ev.time, eighthGrid)).sort((a, b) => a - b);
+    expect(errsPlus[Math.floor(errsPlus.length / 2)]).toBeLessThan(0.025);
   });
 
   it('hits chronologically earliest pending tile on rapid same-lane streams in HitJudge', () => {

@@ -276,6 +276,21 @@ body {
   }
 }
 
+.diff-btn[data-diff="beatz_plus"] {
+  background: linear-gradient(180deg, rgba(78, 10, 32, 0.96) 0%, rgba(44, 16, 4, 0.96) 100%);
+  text-shadow: 0 0 10px rgba(255, 190, 66, 0.85);
+  animation: beatzPlusPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes beatzPlusPulse {
+  0%, 100% {
+    box-shadow: 0 4px 0 #26040f, 0 0 16px rgba(255, 59, 107, 0.6);
+  }
+  50% {
+    box-shadow: 0 4px 0 #2b1304, 0 0 30px rgba(255, 190, 66, 0.82);
+  }
+}
+
 /* Main action row: Settings -> Play (1.25x!) -> Hamburger */
 .main-actions-row {
   display: flex;
