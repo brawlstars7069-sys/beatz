@@ -1,0 +1,539 @@
+import {
+  APPROACH_TIME_SEC,
+  GRACE_PERIOD_SEC,
+  LANE_COLORS,
+  LANE_COUNT,
+  LANE_DARK_COLORS,
+  TILE_ACCENTS,
+} from '../config/constants';
+import type { HitJudge, RuntimeEvent } from '../gameplay/hitJudge';
+import {
+  getLaneQuad,
+  getRoadSpanAt,
+  projectDepth,
+  type Quad2D,
+  type RoadGeometry,
+} from '../gameplay/perspective';
+import { formatKeyLabel } from '../storage/settingsStore';
+import type { Chart, JudgeFeedback } from '../types/game';
+
+interface HitParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  color: string;
+  life: number;
+  maxLife: number;
+}
+
+interface FloatingText {
+  x: number;
+  y: number;
+  text: string;
+  color: string;
+  life: number;
+  maxLife: number;
+}
+
+/**
+ * Renders the infinite 4-lane perspective road, distinct 8-bit tiles
+ * (single / hold / multi / combo), hit line, lane beams, particles, and HUD.
+ */
+export class HighwayRenderer {
+  private laneFlash = [0, 0, 0, 0];
+  private particles: HitParticle[] = [];
+  private texts: FloatingText[] = [];
+  private trauma = 0;
+  private shakeTime = 0;
+  private missTint = 0;
+
+  public reset(): void {
+    this.laneFlash = [0, 0, 0, 0];
+    this.particles = [];
+    this.texts = [];
+    this.trauma = 0;
+    this.missTint = 0;
+  }
+
+  public addLaneFeedback(fb: JudgeFeedback, geom: RoadGeometry, reducedEffects: boolean): void {
+    const color =
+      fb.kind === 'miss'
+        ? '#ff3355'
+        : fb.kind === 'combo'
+          ? TILE_ACCENTS.comboGlow
+          : fb.kind === 'perfect'
+            ? '#ffffff'
+            : LANE_COLORS[fb.lanes[0] ?? 0];
+
+    // Spawn hit burst particles on the hit line
+    const spanHit = getRoadSpanAt(geom, 1);
+    const roadLeft = geom.centerX - spanHit.halfWidth;
+    const laneW = (spanHit.halfWidth * 2) / LANE_COUNT;
+
+    for (const lane of fb.lanes) {
+      this.laneFlash[lane] = fb.kind === 'miss' ? 0.8 : 1.0;
+      const cx = roadLeft + (lane + 0.5) * laneW;
+      const count = fb.kind === 'miss' ? 6 : Math.round(10 + fb.intensity * 10);
+      for (let i = 0; i < count; i++) {
+        const ang = -Math.PI + Math.random() * Math.PI * 2;
+        const speed = 90 + Math.random() * 240;
+        const sz = 4 + Math.floor(Math.random() * 3) * 3;
+        this.particles.push({
+          x: cx + (Math.random() - 0.5) * laneW * 0.6,
+          y: geom.hitLineY,
+          vx: Math.cos(ang) * speed,
+          vy: Math.sin(ang) * speed - 120,
+          size: sz,
+          color: i % 3 === 0 ? color : LANE_COLORS[lane],
+          life: 0,
+          maxLife: 0.28 + Math.random() * 0.25,
+        });
+      }
+    }
+
+    const avgLane = fb.lanes.reduce((a, b) => a + b, 0) / Math.max(1, fb.lanes.length);
+    const textX = roadLeft + (avgLane + 0.5) * laneW;
+    this.texts.push({
+      x: textX,
+      y: geom.hitLineY - 46,
+      text: fb.text,
+      color: fb.kind === 'miss' ? '#ff4466' : fb.kind === 'combo' ? '#ffbe55' : fb.kind === 'perfect' ? '#00ffff' : '#ffe14d',
+      life: 0,
+      maxLife: 0.58,
+    });
+
+    if (fb.kind === 'miss') {
+      this.trauma = Math.min(1, this.trauma + (reducedEffects ? 0.14 : 0.45));
+      this.missTint = reducedEffects ? 0.12 : 0.28;
+    } else if (fb.kind === 'combo' || fb.kind === 'perfect') {
+      this.trauma = Math.min(1, this.trauma + (reducedEffects ? 0 : 0.12 * fb.intensity));
+    }
+  }
+
+  public update(dt: number): void {
+    // Real-time trauma decay (summed sines shake pattern per game-feel best practice)
+    this.trauma = Math.max(0, this.trauma - dt * 2.4);
+    this.shakeTime += dt * 34;
+    this.missTint = Math.max(0, this.missTint - dt * 1.4);
+
+    for (let l = 0; l < LANE_COUNT; l++) {
+      this.laneFlash[l] = Math.max(0, this.laneFlash[l] - dt * 4.5);
+    }
+
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 520 * dt;
+      if (p.life >= p.maxLife) this.particles.splice(i, 1);
+    }
+
+    for (let i = this.texts.length - 1; i >= 0; i--) {
+      const t = this.texts[i];
+      t.life += dt;
+      t.y -= dt * 78;
+      if (t.life >= t.maxLife) this.texts.splice(i, 1);
+    }
+  }
+
+  public getShakeOffset(reducedEffects: boolean): { x: number; y: number } {
+    if (reducedEffects || this.trauma <= 0.001) return { x: 0, y: 0 };
+    const amp = this.trauma * this.trauma * 14;
+    return {
+      x: Math.sin(this.shakeTime * 1.7) * amp,
+      y: Math.sin(this.shakeTime * 2.3) * amp * 0.65,
+    };
+  }
+
+  private drawQuad(
+    ctx: CanvasRenderingContext2D,
+    q: Quad2D,
+    fill: string | CanvasGradient,
+    stroke?: string,
+    lineWidth = 2,
+  ): void {
+    ctx.beginPath();
+    ctx.moveTo(q.tl.x, q.tl.y);
+    ctx.lineTo(q.tr.x, q.tr.y);
+    ctx.lineTo(q.br.x, q.br.y);
+    ctx.lineTo(q.bl.x, q.bl.y);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lineWidth;
+      ctx.stroke();
+    }
+  }
+
+  public render(
+    ctx: CanvasRenderingContext2D,
+    geom: RoadGeometry,
+    chart: Chart,
+    judge: HitJudge,
+    audioTime: number,
+    heldLanes: boolean[],
+    keybinds: [string, string, string, string],
+    beatEnergy: number,
+  ): void {
+    const approachSec = APPROACH_TIME_SEC[chart.difficulty];
+
+    // 1. Road deck surface (semi-transparent dark glass over reactive background)
+    const topSpan = getRoadSpanAt(geom, 0);
+    const botY = geom.bottomY;
+    const botFactor = (botY - geom.horizonY) / Math.max(1, geom.hitLineY - geom.horizonY);
+    const botSpan = getRoadSpanAt(geom, botFactor);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(geom.centerX - topSpan.halfWidth, topSpan.y);
+    ctx.lineTo(geom.centerX + topSpan.halfWidth, topSpan.y);
+    ctx.lineTo(geom.centerX + botSpan.halfWidth, botSpan.y);
+    ctx.lineTo(geom.centerX - botSpan.halfWidth, botSpan.y);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(7, 4, 20, 0.86)';
+    ctx.fill();
+
+    // Subtle colored lane press beams
+    for (let l = 0; l < LANE_COUNT; l++) {
+      const flash = Math.max(this.laneFlash[l], heldLanes[l] ? 0.55 : 0);
+      if (flash > 0.02) {
+        const q = getLaneQuad(geom, l, botFactor, 0, 0);
+        const grad = ctx.createLinearGradient(0, geom.hitLineY, 0, geom.horizonY);
+        grad.addColorStop(0, LANE_COLORS[l]);
+        grad.addColorStop(0.55, LANE_COLORS[l] + '44');
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.globalAlpha = flash * 0.42;
+        this.drawQuad(ctx, q, grad);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // 2. Scrolling BPM-synced horizontal perspective beat bars
+    const beatPeriod = 60 / Math.max(60, chart.bpm);
+    const firstBeat = Math.floor((audioTime - chart.beatOffset) / beatPeriod) * beatPeriod + chart.beatOffset;
+    ctx.strokeStyle = `rgba(148, 128, 255, ${0.18 + beatEnergy * 0.22})`;
+    for (let bt = firstBeat; bt < audioTime + approachSec; bt += beatPeriod) {
+      const prog = 1 - (bt - audioTime) / approachSec;
+      if (prog < 0.02 || prog > 1.2) continue;
+      const d = projectDepth(prog);
+      const sp = getRoadSpanAt(geom, d);
+      ctx.lineWidth = prog > 0.7 ? 2 : 1;
+      ctx.beginPath();
+      ctx.moveTo(geom.centerX - sp.halfWidth, sp.y);
+      ctx.lineTo(geom.centerX + sp.halfWidth, sp.y);
+      ctx.stroke();
+    }
+
+    // 3. Lane dividers and glowing road rails
+    for (let l = 0; l <= LANE_COUNT; l++) {
+      const norm = l / LANE_COUNT;
+      const xTop = geom.centerX - topSpan.halfWidth + topSpan.halfWidth * 2 * norm;
+      const xBot = geom.centerX - botSpan.halfWidth + botSpan.halfWidth * 2 * norm;
+      ctx.beginPath();
+      ctx.moveTo(xTop, topSpan.y);
+      ctx.lineTo(xBot, botSpan.y);
+      const isOuter = l === 0 || l === LANE_COUNT;
+      ctx.strokeStyle = isOuter ? '#00f5ff' : 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = isOuter ? 4 : 2;
+      ctx.stroke();
+    }
+
+    // 4. Horizontal Hit Line spanning the entire road width
+    const hitSpan = getRoadSpanAt(geom, 1);
+    const hitLeft = geom.centerX - hitSpan.halfWidth;
+    const hitRight = geom.centerX + hitSpan.halfWidth;
+    const hitGlowH = 12 + beatEnergy * 8;
+
+    ctx.fillStyle = 'rgba(0, 245, 255, 0.24)';
+    ctx.fillRect(hitLeft - 6, geom.hitLineY - hitGlowH * 0.5, hitSpan.halfWidth * 2 + 12, hitGlowH);
+
+    // Per-lane hit pads
+    const padW = (hitSpan.halfWidth * 2) / LANE_COUNT;
+    for (let l = 0; l < LANE_COUNT; l++) {
+      const px = hitLeft + l * padW;
+      const isActive = heldLanes[l] || this.laneFlash[l] > 0.25;
+      ctx.fillStyle = isActive ? LANE_COLORS[l] : 'rgba(15, 10, 36, 0.85)';
+      ctx.fillRect(px + 3, geom.hitLineY - 7, padW - 6, 14);
+      ctx.strokeStyle = LANE_COLORS[l];
+      ctx.lineWidth = isActive ? 3 : 2;
+      ctx.strokeRect(px + 3, geom.hitLineY - 7, padW - 6, 14);
+    }
+
+    // Razor bright center strike bar
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(hitLeft - 2, geom.hitLineY - 2, hitRight - hitLeft + 4, 4);
+
+    // 5. Render incoming tiles back-to-front (painter's algorithm)
+    const visible: RuntimeEvent[] = [];
+    for (const re of judge.runtimeEvents) {
+      if (re.state === 'hit' && re.event.type !== 'hold') continue;
+      if (re.state === 'hit' && re.event.type === 'hold' && audioTime > re.event.time + re.event.duration + 0.1) continue;
+      const ev = re.event;
+      const startDiff = ev.time - audioTime;
+      const endDiff = ev.time + ev.duration - audioTime;
+      if (startDiff > approachSec || endDiff < -0.35) continue;
+      visible.push(re);
+    }
+
+    // Draw farthest first
+    visible.sort((a, b) => b.event.time - a.event.time);
+
+    for (const re of visible) {
+      this.drawTile(ctx, geom, re, audioTime, approachSec);
+    }
+
+    // 6. Keycap labels & mobile touch zone dividers near bottom of road
+    const labelY = Math.min(geom.height - 26, geom.hitLineY + (geom.isPortrait ? 58 : 48));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const fontSize = geom.isPortrait ? 18 : 16;
+    ctx.font = `700 ${fontSize}px "Press Start 2P", monospace`;
+
+    for (let l = 0; l < LANE_COUNT; l++) {
+      const lx = hitLeft + (l + 0.5) * padW;
+      const active = heldLanes[l];
+      const boxS = geom.isPortrait ? 44 : 40;
+      ctx.fillStyle = active ? LANE_COLORS[l] : 'rgba(10, 6, 26, 0.85)';
+      ctx.fillRect(lx - boxS * 0.5, labelY - boxS * 0.5, boxS, boxS);
+      ctx.strokeStyle = LANE_COLORS[l];
+      ctx.lineWidth = active ? 3 : 2;
+      ctx.strokeRect(lx - boxS * 0.5, labelY - boxS * 0.5, boxS, boxS);
+
+      ctx.fillStyle = active ? '#090418' : '#ffffff';
+      ctx.fillText(formatKeyLabel(keybinds[l]), lx, labelY + 1);
+    }
+
+    // 7. Preparation countdown (first 3.0s)
+    if (audioTime < GRACE_PERIOD_SEC) {
+      const remain = Math.max(0, GRACE_PERIOD_SEC - audioTime);
+      const countNum = Math.ceil(remain);
+      const cx = geom.centerX;
+      const cy = geom.horizonY + (geom.hitLineY - geom.horizonY) * 0.42;
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = 'rgba(9, 4, 24, 0.72)';
+      ctx.fillRect(cx - 170, cy - 58, 340, 116);
+      ctx.strokeStyle = '#00f5ff';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(cx - 170, cy - 58, 340, 116);
+
+      ctx.font = `700 ${geom.isPortrait ? 14 : 16}px "Press Start 2P", monospace`;
+      ctx.fillStyle = '#ffe14d';
+      ctx.fillText('ГОТОВЬСЯ!', cx, cy - 26);
+
+      ctx.font = `700 ${geom.isPortrait ? 34 : 42}px "Press Start 2P", monospace`;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(String(countNum), cx, cy + 20);
+      ctx.restore();
+    }
+
+    // 8. Hit particles & floating pixel judgment text
+    for (const p of this.particles) {
+      ctx.globalAlpha = Math.max(0, 1 - p.life / p.maxLife);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(Math.round(p.x - p.size * 0.5), Math.round(p.y - p.size * 0.5), p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const t of this.texts) {
+      const alpha = Math.max(0, 1 - t.life / t.maxLife);
+      ctx.globalAlpha = alpha;
+      ctx.font = `700 ${geom.isPortrait ? 14 : 16}px "Press Start 2P", monospace`;
+      ctx.fillStyle = '#090418';
+      ctx.fillText(t.text, t.x + 2, t.y + 2);
+      ctx.fillStyle = t.color;
+      ctx.fillText(t.text, t.x, t.y);
+    }
+    ctx.globalAlpha = 1;
+
+    // Brief subtle miss red vignette
+    if (this.missTint > 0.01) {
+      ctx.fillStyle = `rgba(255, 25, 65, ${this.missTint * 0.35})`;
+      ctx.fillRect(0, 0, geom.width, geom.height);
+    }
+
+    ctx.restore();
+  }
+
+  private drawTile(
+    ctx: CanvasRenderingContext2D,
+    geom: RoadGeometry,
+    re: RuntimeEvent,
+    audioTime: number,
+    approachSec: number,
+  ): void {
+    const ev = re.event;
+    const headProg = 1 - (ev.time - audioTime) / approachSec;
+    const headDepth = projectDepth(headProg);
+    const tileThick = Math.max(0.035, 0.068 * Math.min(1.1, headDepth + 0.15));
+    const tailProg = 1 - (ev.time + ev.duration - audioTime) / approachSec;
+    const isMissed = re.state === 'missed';
+
+    if (ev.type === 'single') {
+      const lane = ev.lanes[0];
+      const q = getLaneQuad(geom, lane, headDepth, Math.max(0, headDepth - tileThick), 0.06);
+      this.drawQuad(
+        ctx,
+        q,
+        isMissed ? '#552233' : LANE_COLORS[lane],
+        isMissed ? '#ff3355' : '#ffffff',
+        headProg > 0.5 ? 2 : 1,
+      );
+      // Bright pixel bevel strip at leading edge
+      const bevel = getLaneQuad(geom, lane, headDepth, Math.max(0, headDepth - tileThick * 0.32), 0.14);
+      this.drawQuad(ctx, bevel, isMissed ? '#773344' : '#ffffff');
+      return;
+    }
+
+    if (ev.type === 'multi') {
+      // Draw horizontal neon connector bar linking chord lanes so it clearly reads as a chord
+      const minL = ev.lanes[0];
+      const maxL = ev.lanes[ev.lanes.length - 1];
+      const backD = Math.max(0, headDepth - tileThick * 0.72);
+      const frontSpan = getRoadSpanAt(geom, headDepth);
+      const backSpan = getRoadSpanAt(geom, backD);
+      const xStart = geom.centerX - frontSpan.halfWidth + frontSpan.halfWidth * 2 * ((minL + 0.5) / LANE_COUNT);
+      const xEnd = geom.centerX - frontSpan.halfWidth + frontSpan.halfWidth * 2 * ((maxL + 0.5) / LANE_COUNT);
+      const barY = (frontSpan.y + backSpan.y) * 0.5;
+      ctx.fillStyle = isMissed ? '#ff3355' : TILE_ACCENTS.multiGlow;
+      ctx.globalAlpha = isMissed ? 0.4 : 0.85;
+      ctx.fillRect(xStart, barY - 4, xEnd - xStart, 8);
+      ctx.globalAlpha = 1;
+
+      for (const lane of ev.lanes) {
+        const alreadyPressed = re.hitLanes.has(lane);
+        const q = getLaneQuad(geom, lane, headDepth, Math.max(0, headDepth - tileThick * 1.08), 0.045);
+        this.drawQuad(
+          ctx,
+          q,
+          isMissed ? '#552233' : alreadyPressed ? '#ffffff' : LANE_COLORS[lane],
+          '#ffffff',
+          2.5,
+        );
+        const core = getLaneQuad(
+          geom,
+          lane,
+          Math.max(0, headDepth - tileThick * 0.2),
+          Math.max(0, headDepth - tileThick * 0.75),
+          0.22,
+        );
+        this.drawQuad(ctx, core, '#ffffff');
+      }
+
+      // Chord badge (×2 / ×3 / ×4)
+      if (headProg > 0.25) {
+        const cx = (xStart + xEnd) * 0.5;
+        ctx.font = `700 ${Math.round(10 + headProg * 6)}px "Press Start 2P", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#090418';
+        ctx.fillText(`×${ev.lanes.length}`, cx + 1, barY + 1);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(`×${ev.lanes.length}`, cx, barY);
+      }
+      return;
+    }
+
+    if (ev.type === 'hold') {
+      const lane = ev.lanes[0];
+      const frontClampProg = re.state === 'active' ? 1.0 : headProg;
+      const frontD = projectDepth(Math.max(0, frontClampProg));
+      const backD = projectDepth(Math.max(0, tailProg));
+
+      if (frontD > backD) {
+        const bodyColor = isMissed
+          ? '#4a1b2b'
+          : re.state === 'active'
+            ? LANE_COLORS[lane]
+            : LANE_DARK_COLORS[lane];
+        const bodyQuad = getLaneQuad(geom, lane, frontD, backD, 0.20);
+        this.drawQuad(
+          ctx,
+          bodyQuad,
+          bodyColor,
+          isMissed ? '#ff3355' : LANE_COLORS[lane],
+          2,
+        );
+
+        // Glowing inner energy spine
+        const spine = getLaneQuad(geom, lane, frontD, backD, 0.38);
+        this.drawQuad(
+          ctx,
+          spine,
+          isMissed ? '#662238' : re.state === 'active' ? '#ffffff' : LANE_COLORS[lane],
+        );
+      }
+
+      // Anchor head tile
+      if (re.state !== 'hit') {
+        const headQ = getLaneQuad(geom, lane, frontD, Math.max(0, frontD - tileThick * 0.95), 0.06);
+        this.drawQuad(ctx, headQ, isMissed ? '#552233' : LANE_COLORS[lane], '#ffffff', 2.5);
+        const cap = getLaneQuad(geom, lane, frontD, Math.max(0, frontD - tileThick * 0.32), 0.16);
+        this.drawQuad(ctx, cap, TILE_ACCENTS.holdHighlight);
+      }
+      return;
+    }
+
+    if (ev.type === 'combo') {
+      const lane = ev.lanes[0];
+      const frontClampProg = re.state === 'active' ? 1.0 : headProg;
+      const frontD = projectDepth(Math.max(0, frontClampProg));
+      const backD = projectDepth(Math.max(0, tailProg));
+      const pulse = 0.5 + 0.5 * Math.sin(audioTime * 22);
+
+      if (frontD > backD) {
+        const bodyQuad = getLaneQuad(geom, lane, frontD, backD, 0.08);
+        this.drawQuad(
+          ctx,
+          bodyQuad,
+          isMissed ? '#3a111a' : re.state === 'active' ? '#8c280f' : TILE_ACCENTS.comboBg,
+          isMissed ? '#ff3355' : pulse > 0.5 ? TILE_ACCENTS.comboGlow : '#ff3b30',
+          3,
+        );
+
+        // Fill meter indicating completed taps
+        const ratio = Math.min(1, re.comboTaps / Math.max(1, ev.taps));
+        if (ratio > 0) {
+          const fillBackD = frontD - (frontD - backD) * ratio;
+          const fillQ = getLaneQuad(geom, lane, frontD, fillBackD, 0.13);
+          this.drawQuad(ctx, fillQ, TILE_ACCENTS.comboGlow);
+        }
+      }
+
+      // Prominent tap-count indicator on front of combo bar
+      const remaining = Math.max(0, ev.taps - re.comboTaps);
+      if (headProg > 0.12 && remaining > 0) {
+        const badgeDepth = Math.min(1.0, Math.max(backD + 0.02, frontD - 0.02));
+        const sp = getRoadSpanAt(geom, badgeDepth);
+        const cx = geom.centerX - sp.halfWidth + sp.halfWidth * 2 * ((lane + 0.5) / LANE_COUNT);
+        const cy = sp.y - 14;
+        const size = Math.round(13 + Math.min(1, headProg) * 10);
+        const bounce = audioTime - re.lastTapAt < 0.09 ? 1.28 : 1;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(bounce, bounce);
+        ctx.fillStyle = '#090418';
+        ctx.fillRect(-size * 1.15, -size * 0.72, size * 2.3, size * 1.44);
+        ctx.strokeStyle = TILE_ACCENTS.comboGlow;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(-size * 1.15, -size * 0.72, size * 2.3, size * 1.44);
+
+        ctx.font = `700 ${size}px "Press Start 2P", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(`${remaining}x`, 0, 1);
+        ctx.restore();
+      }
+    }
+  }
+}
