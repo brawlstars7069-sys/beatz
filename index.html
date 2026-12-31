@@ -21,7 +21,23 @@
       <canvas id="game-canvas" aria-label="Игровое поле BeatZ"></canvas>
       <div id="ui-root"></div>
       <div class="scanlines" aria-hidden="true"></div>
-      <div class="crt-screen-fx" aria-hidden="true"></div>
+      <div class="crt-screen-fx" aria-hidden="true">
+        <svg class="crt-bezel-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
+          <path
+            class="crt-bezel-mask"
+            fill="#020305"
+            fill-rule="evenodd"
+            d="M0,0 H1000 V1000 H0 Z M48,14 Q500,-2 952,14 Q988,18 990,54 Q1002,500 990,946 Q988,982 952,986 Q500,1002 48,986 Q12,982 10,946 Q-2,500 10,54 Q12,18 48,14 Z"
+          />
+          <path
+            class="crt-bezel-rim"
+            fill="none"
+            stroke="rgba(175, 210, 235, 0.13)"
+            stroke-width="2"
+            d="M48,14 Q500,-2 952,14 Q988,18 990,54 Q1002,500 990,946 Q988,982 952,986 Q500,1002 48,986 Q12,982 10,946 Q-2,500 10,54 Q12,18 48,14 Z"
+          />
+        </svg>
+      </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
