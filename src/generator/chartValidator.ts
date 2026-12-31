@@ -144,7 +144,7 @@ export function sanitizeChartEvents(
           taps: 0,
         });
       } else {
-        const maxCps = difficulty === 'beatz_plus' ? 9.5 : 8.5;
+        const maxCps = difficulty === 'beatz' ? 9.5 : 8.5;
         const maxPlayableTaps = Math.max(2, Math.floor(clampedDur * maxCps));
         const safeTaps = Math.max(2, Math.min(maxPlayableTaps, taps || 3));
         candidates.push({
