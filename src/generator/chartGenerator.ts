@@ -83,22 +83,22 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
     multiThreshold: 0.58,
     dualSingleChance: 0.26,
   },
-  true_muzic: {
-    minIoiFloor: 0.045, // Unthrottled 45 ms spacing regardless of BPM!
-    minIoiBeatFrac: 0,
-    minPeak: 0.055,
-    minProminence: 0.032,
-    maxBarNotes: Infinity,
+  beatz: {
+    minIoiFloor: 0.115,
+    minIoiBeatFrac: 0.24,
+    minPeak: 0.11,
+    minProminence: 0.075,
+    maxBarNotes: Infinity, // Controlled via BPM-independent 2s sliding-window NPS budget
     allowHold: true,
-    minHoldSec: 0.34,
-    maxHoldSec: 2.4,
+    minHoldSec: 0.40,
+    maxHoldSec: 2.0,
     allowCombo: true,
-    comboMaxIoiSec: 0.055, // > ~18.2 hits/s buzz roll / tremolo
-    comboMaxCps: 11.5,
-    comboCooldownSec: 4.5,
+    comboMaxIoiSec: 0.105, // Only true fast same-sound rolls (> ~9.5 hits/s)
+    comboMaxCps: 6.8,
+    comboCooldownSec: 5.5,
     maxMultiLanes: 4,
-    multiThreshold: 0.52,
-    dualSingleChance: 0.32,
+    multiThreshold: 0.68,
+    dualSingleChance: 0.10,
   },
 };
 
@@ -156,6 +156,13 @@ function localFloorPercentile(env: Float32Array, centerFrame: number, halfWin: n
   }
   vals.sort((a, b) => a - b);
   return vals[Math.floor(vals.length * 0.3)] ?? 0;
+}
+
+function computeMedian(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
 }
 
 /**
@@ -460,11 +467,52 @@ export function generateChartFromMono(
 
   // 2. Global salience-priority thinning for remaining raw peaks (no tight Medium skipping!)
   const minIoi = Math.max(profile.minIoiFloor, beatTrack.beatPeriod * profile.minIoiBeatFrac);
+  const isBeatzMode = difficulty === 'beatz';
+
+  // For calibrated `beatz` mode: compute Median + MAD adaptive prominence floor
+  let adaptivePromFloor = profile.minProminence;
+  if (isBeatzMode) {
+    const promSample: number[] = [];
+    for (let i = 0; i < rawPeaks.length; i++) {
+      if (consumed.has(i)) continue;
+      if (rawPeaks[i].val >= 0.08) {
+        promSample.push(rawPeaks[i].prominence);
+      }
+    }
+    if (promSample.length >= 6) {
+      const med = computeMedian(promSample);
+      const mad = computeMedian(promSample.map((v) => Math.abs(v - med)));
+      adaptivePromFloor = Math.max(profile.minProminence, Math.min(0.24, med + 0.35 * mad));
+    }
+  }
+
   const eligiblePeaks: RawOnsetPeak[] = [];
   for (let i = 0; i < rawPeaks.length; i++) {
     if (consumed.has(i)) continue;
     const p = rawPeaks[i];
-    if (p.val < profile.minPeak || p.prominence < profile.minProminence) continue;
+    if (p.val < profile.minPeak) continue;
+
+    if (isBeatzMode) {
+      // Anti-hiss / cymbal-wash / vocal-sibilance filter
+      if (p.air > 0.55 && p.kick < 0.12 && p.mid < 0.18 && p.lead < 0.22) continue;
+
+      // Global Median + MAD floor (main tracked beats get slight tolerance)
+      const isStrongBeat = p.isBeat && p.val >= 0.20 && p.prominence >= profile.minProminence;
+      if (p.prominence < adaptivePromFloor && !isStrongBeat) continue;
+
+      // Local relative dominance (±0.65s window): drop ghost ripples in dense mixes
+      let localMaxVal = p.val;
+      for (let j = i - 1; j >= 0 && p.time - rawPeaks[j].time <= 0.65; j--) {
+        if (rawPeaks[j].val > localMaxVal) localMaxVal = rawPeaks[j].val;
+      }
+      for (let j = i + 1; j < rawPeaks.length && rawPeaks[j].time - p.time <= 0.65; j++) {
+        if (rawPeaks[j].val > localMaxVal) localMaxVal = rawPeaks[j].val;
+      }
+      if (p.val < localMaxVal * 0.36 && !(p.isBeat && p.val >= 0.22)) continue;
+    } else {
+      if (p.prominence < profile.minProminence) continue;
+    }
+
     eligiblePeaks.push(p);
   }
 
@@ -481,13 +529,26 @@ export function generateChartFromMono(
 
     // Enforce minIoi against already accepted stronger peaks
     let tooClose = false;
+    let countIn2s = 0;
     for (let j = 0; j < acceptedPeaks.length; j++) {
-      if (Math.abs(acceptedPeaks[j].time - p.time) < minIoi) {
+      const dt = Math.abs(acceptedPeaks[j].time - p.time);
+      if (dt < minIoi) {
         tooClose = true;
         break;
       }
+      if (isBeatzMode && dt <= 1.0) {
+        countIn2s++;
+      }
     }
     if (tooClose) continue;
+
+    // BPM-independent 2s sliding-window NPS cap for `beatz` (2.8 -> 6.2 notes/s)
+    if (isBeatzMode) {
+      const energyFactor = Math.min(1, Math.max(0, (p.macroE - 0.15) / 0.70));
+      const targetNps = 2.8 + energyFactor * 3.4;
+      const maxIn2s = Math.round(targetNps * 2.0);
+      if (countIn2s >= maxIn2s) continue;
+    }
 
     acceptedPeaks.push(p);
     barCounts.set(p.barIndex, (barCounts.get(p.barIndex) ?? 0) + 1);
@@ -603,26 +664,27 @@ export function generateChartFromMono(
     // MULTI chord tile (heavy cross-band downbeats / chorus impacts)
     const crossBandScore =
       Math.min(1, p.kick) * 0.45 + Math.min(1, p.mid) * 0.35 + Math.min(1, p.lead) * 0.2;
+    const prevGap = lastTime >= 0 ? p.time - lastTime : 1.0;
+    const multiCooldown = isBeatzMode ? 1.1 : difficulty === 'hard' ? 0.52 : 0.9;
+    const multiMinEnergy = isBeatzMode ? 0.52 : 0.44;
+    const hasChordAir = !isBeatzMode || (prevGap >= 0.18 && gapToNext >= 0.18);
 
     if (
       profile.maxMultiLanes >= 2 &&
-      p.time - lastMultiTime >= (difficulty === 'true_muzic' ? 0.36 : difficulty === 'hard' ? 0.52 : 0.9) &&
+      hasChordAir &&
+      p.time - lastMultiTime >= multiCooldown &&
       crossBandScore >= profile.multiThreshold &&
-      p.macroE >= 0.44 &&
+      p.macroE >= multiMinEnergy &&
       (p.isDownbeat || (p.isBeat && p.val > 0.78))
     ) {
       let laneCount = 2;
       if (profile.maxMultiLanes >= 3 && p.macroE > 0.66 && crossBandScore > 0.74 && p.isDownbeat) {
         laneCount = 3;
       }
-      if (
-        profile.maxMultiLanes >= 4 &&
-        p.macroE > 0.80 &&
-        p.val > 0.88 &&
-        p.isDownbeat &&
-        p.time - lastMultiTime >= (difficulty === 'true_muzic' ? 2.0 : 3.0) &&
-        gapToNext >= 0.26
-      ) {
+      const allowFour = isBeatzMode
+        ? p.macroE >= 0.85 && p.val >= 0.92 && p.isDownbeat && p.time - lastMultiTime >= 4.0 && prevGap >= 0.26 && gapToNext >= 0.26
+        : p.macroE > 0.80 && p.val > 0.88 && p.isDownbeat && p.time - lastMultiTime >= 3.0 && gapToNext >= 0.26;
+      if (profile.maxMultiLanes >= 4 && allowFour) {
         laneCount = 4;
       }
 
@@ -710,11 +772,14 @@ export function generateChartFromMono(
       taps: 0,
     });
 
+    const allowDualPair = isBeatzMode
+      ? prevGap >= 0.22 && gapToNext >= 0.22 && p.kick > 0.65 && p.lead > 0.55
+      : p.kick > 0.55 && p.lead > 0.45;
+
     if (
       profile.dualSingleChance > 0 &&
       p.isBeat &&
-      p.kick > 0.55 &&
-      p.lead > 0.45 &&
+      allowDualPair &&
       p.macroE > 0.45 &&
       rng() < profile.dualSingleChance
     ) {

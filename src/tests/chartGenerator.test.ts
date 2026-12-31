@@ -401,7 +401,7 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     // 1. Slow same-sound snare repeat (every 0.26s, ~3.8 hits/s) -> ZERO combos, ordinary singles!
     const slowSame = new Float32Array(SR * 12);
     for (let t = 3.5; t < 10.5; t += 0.26) addSnareHit(slowSame, t);
-    for (const d of ['normal', 'hard', 'true_muzic'] as Difficulty[]) {
+    for (const d of ['normal', 'hard', 'beatz'] as Difficulty[]) {
       const chart = generateChartFromMono(slowSame, SR, {
         trackId: `slow-same-${d}`,
         title: 'Slow Same',
@@ -450,41 +450,86 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     expect(validateChart(hardRoll).valid).toBe(true);
   });
 
-  it('scales density strictly easy < normal < hard < true_muzic on fast 170 BPM track', () => {
-    const fastTrack = buildPolyphonicTrack(24, 170, 0.25);
-    const len = fastTrack.mono.length;
-    // Add crisp alternating 16th-note melody bursts (~88 ms spacing)
-    const beatPeriod = 60 / 170;
-    const rng = createPrng(555);
-    for (let t = 8.0; t < 16.0; t += beatPeriod * 0.25) {
+  it('calibrates BeatZ mode on cluttered 175 BPM track (playable NPS, less clutter than Hard, chord air-space)', () => {
+    const wallTrack = buildPolyphonicTrack(26, 175, 0.25);
+    const len = wallTrack.mono.length;
+    const beatPeriod = 60 / 175;
+    const rng = createPrng(777);
+
+    // Inject dense continuous 16th-note background clutter / hiss / minor transients (~85 ms)
+    for (let t = 3.2; t < 24.5; t += beatPeriod * 0.25) {
       const start = Math.floor(t * SR);
-      const dur = Math.floor(0.04 * SR);
-      const freq = 350 + (Math.floor(rng() * 6) * 220);
+      const dur = Math.floor(0.035 * SR);
+      const freq = 420 + Math.floor(rng() * 6) * 260;
       for (let i = 0; i < dur && start + i < len; i++) {
         const dt = i / SR;
-        fastTrack.mono[start + i] += Math.sin(2 * Math.PI * freq * dt) * Math.exp(-dt * 45) * 0.55;
+        wallTrack.mono[start + i] += Math.sin(2 * Math.PI * freq * dt) * Math.exp(-dt * 55) * 0.26;
+      }
+      // Subtle hi-hat hiss spike
+      for (let i = 0; i < Math.floor(0.025 * SR) && start + i < len; i++) {
+        const dt = i / SR;
+        const n = (rng() * 2 - 1) - (rng() * 2 - 1) * 0.5;
+        wallTrack.mono[start + i] += n * Math.exp(-dt * 95) * 0.14;
       }
     }
 
-    const easy = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'easy' });
-    const normal = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'normal' });
-    const hard = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'hard' });
-    const tm = generateChartFromMono(fastTrack.mono, SR, { trackId: 'f170', title: 'F170', difficulty: 'true_muzic' });
+    const easy = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'easy' });
+    const normal = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'normal' });
+    const hard = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'hard' });
+    const beatz = generateChartFromMono(wallTrack.mono, SR, { trackId: 'w175', title: 'W175', difficulty: 'beatz' });
 
-    for (const c of [easy, normal, hard, tm]) {
+    for (const c of [easy, normal, hard, beatz]) {
       expect(validateChart(c).valid).toBe(true);
     }
 
+    // Playable average active NPS on BeatZ (<= 6.8 notes/sec) and strictly less cluttered than raw Hard
+    const activeDur = Math.max(1, beatz.duration - GRACE_PERIOD_SEC);
+    expect(beatz.events.length / activeDur).toBeLessThanOrEqual(6.8);
+    expect(beatz.events.length).toBeLessThanOrEqual(hard.events.length);
+    expect(hard.events.length).toBeGreaterThanOrEqual(normal.events.length);
     expect(normal.events.length).toBeGreaterThan(easy.events.length);
-    expect(hard.events.length).toBeGreaterThan(normal.events.length);
-    expect(tm.events.length).toBeGreaterThan(hard.events.length);
+
+    // Every `multi` chord in BeatZ has clean breathing room (>= 0.17s) around adjacent notes
+    for (let i = 0; i < beatz.events.length; i++) {
+      const ev = beatz.events[i];
+      if (ev.type !== 'multi') continue;
+      if (i > 0) {
+        const prev = beatz.events[i - 1];
+        expect(ev.time - (prev.time + prev.duration)).toBeGreaterThanOrEqual(0.17);
+      }
+      if (i + 1 < beatz.events.length) {
+        const next = beatz.events[i + 1];
+        expect(next.time - ev.time).toBeGreaterThanOrEqual(0.17);
+      }
+    }
+
+    // Clean 124.5 BPM alignment + determinism for BeatZ
+    const beatzCleanA = generateChartFromMono(poly.mono, SR, {
+      trackId: 'beatz-clean',
+      title: 'BeatZ Clean',
+      difficulty: 'beatz',
+    });
+    const beatzCleanB = generateChartFromMono(poly.mono, SR, {
+      trackId: 'beatz-clean',
+      title: 'BeatZ Clean',
+      difficulty: 'beatz',
+    });
+    expect(beatzCleanA).toEqual(beatzCleanB);
+
+    const eighthGrid: number[] = [];
+    const p124 = 60 / 124.5;
+    for (const bt of poly.truthBeats) {
+      eighthGrid.push(bt, bt + p124 * 0.5);
+    }
+    const errs = beatzCleanA.events.map((ev) => nearestAbsError(ev.time, eighthGrid)).sort((a, b) => a - b);
+    expect(errs[Math.floor(errs.length / 2)]).toBeLessThan(0.025);
   });
 
   it('hits chronologically earliest pending tile on rapid same-lane streams in HitJudge', () => {
     const chart: Chart = {
       trackId: 'chrono-test',
       title: 'Chrono Test',
-      difficulty: 'true_muzic',
+      difficulty: 'beatz',
       bpm: 180,
       beatOffset: 0,
       beats: [5.0],
