@@ -270,6 +270,7 @@ class BeatZApp {
     this.judge = new HitJudge(chart);
     this.highway.reset();
     this.sonyBg.reset();
+    this.sonyBg.setTheme(this.loadedAudio?.info.coverTheme ?? null);
     this.paused = false;
     this.endedHandled = false;
     this.lastTriggeredTransitionIdx = -1;
@@ -433,6 +434,8 @@ class BeatZApp {
         this.settings.keybinds,
         beatEnergy,
         dyn,
+        this.loadedAudio?.info.coverTheme,
+        this.settings.reducedEffects,
       );
       this.ctx.restore();
     }

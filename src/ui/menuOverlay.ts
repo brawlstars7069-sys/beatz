@@ -156,7 +156,30 @@ export class MenuOverlay {
       const mins = Math.floor(info.duration / 60);
       const secs = Math.floor(info.duration % 60).toString().padStart(2, '0');
       const badge = info.sourceType === 'demo' ? 'ДЕМО' : info.sourceType === 'file' ? 'ФАЙЛ' : 'URL';
-      this.statusEl.textContent = `[${badge}] ${info.title} • ${mins}:${secs}`;
+      this.statusEl.replaceChildren();
+      if (info.coverTheme) {
+        if (info.coverTheme.previewUrl) {
+          const img = document.createElement('img');
+          img.src = info.coverTheme.previewUrl;
+          img.alt = '';
+          img.className = 'cover-thumb';
+          this.statusEl.appendChild(img);
+        }
+        const swatches = document.createElement('span');
+        swatches.className = 'cover-swatches';
+        swatches.setAttribute('aria-hidden', 'true');
+        const sw1 = document.createElement('span');
+        sw1.className = 'cover-swatch';
+        sw1.style.background = `rgb(${info.coverTheme.primary.join(',')})`;
+        const sw2 = document.createElement('span');
+        sw2.className = 'cover-swatch';
+        sw2.style.background = `rgb(${info.coverTheme.secondary.join(',')})`;
+        swatches.append(sw1, sw2);
+        this.statusEl.appendChild(swatches);
+      }
+      const label = document.createElement('span');
+      label.textContent = `[${badge}] ${info.title} • ${mins}:${secs}`;
+      this.statusEl.appendChild(label);
       this.statusEl.classList.add('is-ready');
     } else {
       this.playBtn.disabled = true;

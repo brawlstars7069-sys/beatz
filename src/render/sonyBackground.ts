@@ -1,10 +1,10 @@
-import type { DynamicVisualState, RealtimeBands } from '../types/game';
+import type { DynamicVisualState, RealtimeBands, RgbColor, TrackColorTheme } from '../types/game';
 
 interface HitBloom {
   x: number;
   y: number;
   radius: number;
-  color: [number, number, number];
+  color: RgbColor;
   life: number;
   maxLife: number;
   alpha: number;
@@ -19,7 +19,7 @@ interface DustMote {
   alpha: number;
   phase: number;
   soft: boolean; // true = smooth radial out-of-focus mote (zero ring/border)
-  tint: 0 | 1 | 2; // 0 = silver-white, 1 = dusty plum, 2 = pale cyan
+  tint: 0 | 1 | 2; // 0 = silver-white, 1 = left accent tint, 2 = right accent tint
 }
 
 interface WindWisp {
@@ -28,22 +28,22 @@ interface WindWisp {
   yNorm: number;
   speed: number;
   len: number;
-  tint: 0 | 1; // 0 = silver-teal, 1 = muted plum
+  tint: 0 | 1;
 }
 
-const EQ_HALF_BANDS = 23;
+const EQ_HALF_BANDS = 32;
 const EQ_SLOTS = 16;
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
 
 function lerpVal(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-function lerpRgb(
-  c1: [number, number, number],
-  c2: [number, number, number],
-  t: number,
-): [number, number, number] {
-  const k = Math.max(0, Math.min(1, t));
+function lerpRgb(c1: RgbColor, c2: RgbColor, t: number): RgbColor {
+  const k = clamp01(t);
   return [
     Math.round(c1[0] + (c2[0] - c1[0]) * k),
     Math.round(c1[1] + (c2[1] - c1[1]) * k),
@@ -51,11 +51,11 @@ function lerpRgb(
   ];
 }
 
-function rgba(c: [number, number, number], a: number): string {
-  return `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+function rgba(c: RgbColor, a: number): string {
+  return `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${clamp01(a).toFixed(3)})`;
 }
 
-function parseHexToRgb(hex: string): [number, number, number] {
+function parseHexToRgb(hex: string): RgbColor {
   const clean = hex.replace('#', '');
   if (clean.length === 6) {
     const n = parseInt(clean, 16);
@@ -87,16 +87,14 @@ function createGrainCanvas(): HTMLCanvasElement | null {
   };
 
   for (let i = 0; i < d.length; i += 4) {
-    const n = (rand() + rand()) * 0.5; // mildly bell-curved grain
+    const n = (rand() + rand()) * 0.5;
     if (n > 0.5) {
-      // Subtle bright cool-neutral film speck
       const lum = 195 + Math.floor((n - 0.5) * 110);
       d[i] = Math.min(255, lum - 4);
       d[i + 1] = Math.min(255, lum);
       d[i + 2] = Math.min(255, lum + 7);
       d[i + 3] = Math.floor((n - 0.5) * 44);
     } else {
-      // Subtle dark matte film speck
       d[i] = 2;
       d[i + 1] = 4;
       d[i + 2] = 6;
@@ -108,11 +106,14 @@ function createGrainCanvas(): HTMLCanvasElement | null {
 }
 
 /**
- * Atmospheric obsidian & frosted smoky silk-wave backdrop matched 1-to-1 to the
- * user's desktop wallpaper (grainy charcoal-obsidian sky, warm espresso-amber
- * lower-left glow, dusty plum left entry, petrol-teal caustic folds, crisp
- * micro-dust motes with zero ring borders), paired with the 45-column
- * center-symmetrical pixelated horizon equalizer and neon divider bar.
+ * Atmospheric obsidian & frosted smoky silk-wave backdrop matched to the user's
+ * desktop wallpaper, enhanced with:
+ * - true low-frequency bass-visualizer waves (tight calm ribbon with no bass;
+ *   wide, fast, 3D counter-rotating folds on heavy bass hits);
+ * - edge-weighted white bass light pulse fading smoothly toward screen center;
+ * - edge-to-edge full-width center-symmetrical pixelated horizon equalizer;
+ * - cinematic anamorphic lens flare & RGB convergence split on BeatZ drops;
+ * - automatic cover-art color grading via `setTheme()`.
  */
 export class SonyReactiveBackground {
   private time = 0;
@@ -125,6 +126,17 @@ export class SonyReactiveBackground {
   private smoothHigh = 0.08;
   private dropBloom = 0;
   private dropBloomStrength = 0;
+
+  // Dedicated low-frequency bass tracker & continuous wave rotation phases
+  private bassDrive = 0.05;
+  private bassBaseline = 0.08;
+  private bassPunch = 0;
+  private bassPower = 0;
+  private waveDriftPhase = 0;
+  private waveTwistPhase = 0;
+
+  // Automatic cover-art color-grading theme (null = default obsidian/plum/petrol-teal wallpaper)
+  private theme: TrackColorTheme | null = null;
 
   // Cached tileable film-grain pattern
   private grainCanvas: HTMLCanvasElement | null = null;
@@ -139,7 +151,7 @@ export class SonyReactiveBackground {
   private smoothBuildup = 0;
   private smoothBrightness = 0.5;
 
-  // Center-symmetrical edge-to-edge pixelated LED horizon equalizer with phosphor afterglow trails
+  // Edge-to-edge center-symmetrical pixelated LED horizon equalizer (32 radial bands x 16 rows)
   private eqLevels = new Float32Array(EQ_HALF_BANDS);
   private eqBandRef = new Float32Array(EQ_HALF_BANDS).fill(0.55);
   private eqSegGlow = new Float32Array(EQ_HALF_BANDS * EQ_SLOTS);
@@ -152,19 +164,13 @@ export class SonyReactiveBackground {
   constructor() {
     this.grainCanvas = createGrainCanvas();
 
-    // 95 realistic micro-dust motes (concentrated naturally around the smoky wave band)
     for (let i = 0; i < 95; i++) {
       const nearWave = i < 58;
-      const y = nearWave
-        ? 0.16 + Math.random() * 0.44
-        : Math.random();
+      const y = nearWave ? 0.16 + Math.random() * 0.44 : Math.random();
       const x = Math.random();
       const isSoft = Math.random() < 0.22;
-      const tint: 0 | 1 | 2 = x < 0.22 && Math.random() < 0.55
-        ? 1
-        : x > 0.62 && Math.random() < 0.5
-          ? 2
-          : 0;
+      const tint: 0 | 1 | 2 =
+        x < 0.22 && Math.random() < 0.55 ? 1 : x > 0.62 && Math.random() < 0.5 ? 2 : 0;
 
       this.dust.push({
         x,
@@ -179,21 +185,23 @@ export class SonyReactiveBackground {
       });
     }
 
-    // Subtle atmospheric edge wisps for BeatZ overdrive (no loud neon streaks)
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 18; i++) {
       this.wisps.push({
         side: i % 2 === 0 ? -1 : 1,
-        xNorm: 0.26 + Math.random() * 0.24,
-        yNorm: 0.26 + Math.random() * 0.68,
-        speed: 0.35 + Math.random() * 0.55,
-        len: 42 + Math.random() * 88,
+        xNorm: 0.24 + Math.random() * 0.26,
+        yNorm: 0.25 + Math.random() * 0.68,
+        speed: 0.4 + Math.random() * 0.6,
+        len: 48 + Math.random() * 96,
         tint: i % 3 === 0 ? 1 : 0,
       });
     }
   }
 
+  public setTheme(theme: TrackColorTheme | null): void {
+    this.theme = theme;
+  }
+
   public addRipple(x: number, y: number, color: string, intensity = 0.8): void {
-    // Soft localized ambient mist bloom — NO harsh expanding circle stroke rings
     this.blooms.push({
       x,
       y,
@@ -209,9 +217,8 @@ export class SonyReactiveBackground {
   }
 
   public triggerDropShockwave(_x: number, _y: number, strength = 1): void {
-    // Realistic decaying ambient wave illumination breath (zero giant double circles)
     this.dropBloom = 1.0;
-    this.dropBloomStrength = Math.max(0.4, Math.min(1.0, strength));
+    this.dropBloomStrength = Math.max(0.45, Math.min(1.0, strength));
   }
 
   public triggerGlitch(durationSec = 0.09): void {
@@ -223,6 +230,10 @@ export class SonyReactiveBackground {
     this.glitchTimer = 0;
     this.dropBloom = 0;
     this.dropBloomStrength = 0;
+    this.bassDrive = 0.05;
+    this.bassBaseline = 0.08;
+    this.bassPunch = 0;
+    this.bassPower = 0;
     this.smoothOverdrive = 0;
     this.smoothBreakdown = 0;
     this.smoothBuildup = 0;
@@ -248,7 +259,7 @@ export class SonyReactiveBackground {
       ? dyn!.sectionKind === 'drop'
         ? 1.0
         : dyn!.sectionKind === 'surge'
-          ? 0.45
+          ? 0.48
           : 0
       : 0;
     const targetBreakdown = active && dyn!.sectionKind === 'breakdown' ? 1.0 : 0;
@@ -260,14 +271,36 @@ export class SonyReactiveBackground {
     this.smoothBuildup = lerpVal(this.smoothBuildup, targetBuildup, Math.min(1, dt * 6));
     this.smoothBrightness = lerpVal(this.smoothBrightness, targetBrightness, dynLerp);
 
+    // Dedicated sub-bass envelope for secondary wave visualizer
+    const spec = bands.spectrum;
+    const specLen = spec.length;
+    const rawSubBass =
+      specLen >= 4
+        ? (spec[0] * 0.3 + spec[1] * 0.4 + spec[2] * 0.2 + spec[3] * 0.1) / 255
+        : bands.bass;
+
+    const bassRate = rawSubBass > this.bassDrive ? 24 : 5.5;
+    this.bassDrive += (rawSubBass - this.bassDrive) * Math.min(1, dt * bassRate);
+    this.bassBaseline += (rawSubBass - this.bassBaseline) * Math.min(1, dt * 1.8);
+    const rawPunch = Math.max(0, rawSubBass - this.bassBaseline);
+    const punchRate = rawPunch > this.bassPunch ? 28 : 9;
+    this.bassPunch += (rawPunch - this.bassPunch) * Math.min(1, dt * punchRate);
+    this.bassPower = Math.pow(clamp01((this.bassDrive - 0.14) / 0.66), 1.35);
+
+    const odBoost = 1 + this.smoothOverdrive * 0.35;
+    const bdCalm = 1 - this.smoothBreakdown * 0.4;
+    this.waveDriftPhase +=
+      dt * Math.max(0.14, (0.24 + this.bassPower * 3.4 + this.bassPunch * 3.8 + this.smoothOverdrive * 0.9) * bdCalm * (reducedEffects ? 0.45 : 1));
+    this.waveTwistPhase +=
+      dt * Math.max(0.18, (0.30 + this.bassPower * 5.0 + this.bassPunch * 5.4 + this.smoothOverdrive * 1.2) * odBoost * bdCalm * (reducedEffects ? 0.45 : 1));
+
     const speedBoost =
       (1 + this.smoothBass * 0.55 + this.smoothMid * 0.3) *
       (1 + this.smoothOverdrive * 0.45 - this.smoothBreakdown * 0.4);
     this.time += dt * Math.max(0.28, speedBoost);
-    this.dropBloom = Math.max(0, this.dropBloom - dt * 1.54); // ~0.65s smooth fade
+    this.dropBloom = Math.max(0, this.dropBloom - dt * 1.18); // ~0.85s cinematic fade
     this.glitchTimer = Math.max(0, this.glitchTimer - dt);
 
-    // Subtle film-grain jitter every ~55ms (static under reducedEffects)
     if (!reducedEffects) {
       this.grainTickTimer += dt;
       if (this.grainTickTimer >= 0.055) {
@@ -277,7 +310,6 @@ export class SonyReactiveBackground {
       }
     }
 
-    // Soft hit mist blooms
     for (let i = this.blooms.length - 1; i >= 0; i--) {
       const b = this.blooms[i];
       b.life += dt;
@@ -286,10 +318,9 @@ export class SonyReactiveBackground {
       }
     }
 
-    // Natural gentle dust mote drift
     const driftMult = reducedEffects
       ? 0.3
-      : 1 + this.smoothBass * 0.45 + this.smoothOverdrive * 0.35 - this.smoothBreakdown * 0.35;
+      : 1 + this.bassPower * 0.95 + this.smoothOverdrive * 0.45 - this.smoothBreakdown * 0.35;
     for (const p of this.dust) {
       p.x += (p.vx + Math.sin(this.time * 0.35 + p.phase) * 0.0025) * dt * driftMult;
       p.y += p.vy * dt * driftMult;
@@ -301,11 +332,10 @@ export class SonyReactiveBackground {
       else if (p.x > 1.02) p.x = -0.02;
     }
 
-    // Subtle atmospheric edge wisps during BeatZ overdrive
-    if (this.smoothOverdrive > 0.06 && !reducedEffects) {
-      const wScale = 0.7 + this.smoothOverdrive * 1.1;
+    if (this.smoothOverdrive > 0.05 && !reducedEffects) {
+      const wScale = 0.8 + this.smoothOverdrive * 1.25;
       for (const ws of this.wisps) {
-        ws.xNorm += dt * ws.speed * 0.12 * wScale;
+        ws.xNorm += dt * ws.speed * 0.14 * wScale;
         if (ws.xNorm > 0.56) {
           ws.xNorm = 0.22 + Math.random() * 0.08;
           ws.yNorm = 0.25 + Math.random() * 0.68;
@@ -313,7 +343,7 @@ export class SonyReactiveBackground {
       }
     }
 
-    // 23-band logarithmic radial horizon equalizer (mirrored symmetrically from center outward)
+    // 32-band logarithmic radial horizon equalizer with lively pink-noise outer edge tilt
     const decayRate = reducedEffects
       ? 6.5
       : Math.max(2.4, 4.0 + this.smoothOverdrive * 1.4 - this.smoothBreakdown * 1.2);
@@ -323,14 +353,12 @@ export class SonyReactiveBackground {
       this.eqSegGlow[k] = g < 0.01 ? 0 : g;
     }
 
-    const spec = bands.spectrum;
-    const specLen = spec.length;
     if (specLen > 2) {
-      const maxBinCap = Math.min(specLen - 1, 115);
+      const maxBinCap = Math.min(specLen - 1, 96);
       for (let i = 0; i < EQ_HALF_BANDS; i++) {
         const bandNorm = i / Math.max(1, EQ_HALF_BANDS - 1);
-        const f0 = Math.pow(i / EQ_HALF_BANDS, 1.48);
-        const f1 = Math.pow((i + 1) / EQ_HALF_BANDS, 1.48);
+        const f0 = Math.pow(i / EQ_HALF_BANDS, 1.44);
+        const f1 = Math.pow((i + 1) / EQ_HALF_BANDS, 1.44);
         const b0 = Math.max(1, Math.min(maxBinCap, Math.floor(1 + f0 * (maxBinCap - 1))));
         const b1 = Math.max(b0, Math.min(maxBinCap, Math.floor(1 + f1 * (maxBinCap - 1))));
 
@@ -345,22 +373,18 @@ export class SonyReactiveBackground {
         }
         const avgVal = cnt > 0 ? sum / cnt : 0;
         let raw = (0.65 * maxVal + 0.35 * avgVal) / 255;
-        // Pink-noise high-frequency tilt so outer wing columns stay energetic
-        raw *= 0.88 + 0.85 * Math.pow(bandNorm, 0.85);
+        // Stronger high-frequency tilt so the outermost edge columns stay vividly active
+        raw *= 0.88 + 1.15 * Math.pow(bandNorm, 0.8);
 
-        // Slow adaptive per-band reference peak (keeps mid/high wings lively without faking silence)
         const ref = this.eqBandRef[i];
         if (raw > ref) {
           this.eqBandRef[i] = ref + (raw - ref) * Math.min(1, dt * 4.0);
         } else {
-          this.eqBandRef[i] = ref + (0.42 - ref) * Math.min(1, dt * 0.22);
+          this.eqBandRef[i] = ref + (0.40 - ref) * Math.min(1, dt * 0.22);
         }
 
-        const balanced = Math.max(
-          0,
-          Math.min(1, raw / Math.max(0.38, this.eqBandRef[i] * 0.70 + 0.28)),
-        );
-        const target = Math.pow(balanced, 1.15);
+        const balanced = clamp01(raw / Math.max(0.36, this.eqBandRef[i] * 0.68 + 0.26));
+        const target = Math.pow(balanced, 1.12);
         const prev = this.eqLevels[i];
         const rate = target > prev ? 26 : 11;
         const cur = prev + (target - prev) * Math.min(1, dt * rate);
@@ -389,47 +413,57 @@ export class SonyReactiveBackground {
     const bd = this.smoothBreakdown;
     const bu = this.smoothBuildup;
     const dBreath = this.dropBloom * this.dropBloomStrength;
-    const waveCenterY = horizonY + Math.max(48, (h - horizonY) * 0.16);
+    const waveCenterY = horizonY + Math.max(52, (h - horizonY) * 0.17);
+    const th = this.theme;
 
-    // 1. Exact obsidian charcoal base sky with subtle top-right slate-teal wash
+    // Color-graded palette (falls back to exact 1-to-1 wallpaper obsidian/espresso/plum/teal)
+    const skyTop: RgbColor = th ? lerpRgb([3, 6, 10], th.bgTint, 0.72) : [3, 6, 10];
+    const skyMid: RgbColor = th ? lerpRgb([3, 8, 13], th.bgTint, 0.85) : [3, 8, 13];
+    const skyRight: RgbColor = th ? lerpRgb([5, 17, 24], th.bgTint, 0.92) : [5, 17, 24];
+    const warmCol: RgbColor = th ? th.warmShadow : [46, 25, 11];
+    const leftWaveCol: RgbColor = th ? th.secondary : [128, 30, 100];
+    const rightWaveCol: RgbColor = th ? th.primary : [20, 126, 144];
+    const dropCol: RgbColor = th ? th.dropAccent : [212, 82, 182];
+
+    // 1. Deep obsidian sky gradient
     const sky = ctx.createLinearGradient(0, 0, w, h);
-    sky.addColorStop(0, '#03060a');
-    sky.addColorStop(0.45, '#03080d');
-    sky.addColorStop(0.85, '#051118');
+    sky.addColorStop(0, rgba(skyTop, 1));
+    sky.addColorStop(0.45, rgba(skyMid, 1));
+    sky.addColorStop(0.85, rgba(skyRight, 1));
     sky.addColorStop(1, '#020407');
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Bottom-left warm espresso-amber ambient glow (matched 1-to-1 to wallpaper)
+    // 2. Bottom-left warm ambient glow (cover-graded or exact espresso-amber wallpaper glow)
     const warmR = Math.max(w, h) * 0.56;
     const warmGrad = ctx.createRadialGradient(w * 0.16, h * 0.96, 10, w * 0.16, h * 0.96, warmR);
-    warmGrad.addColorStop(0, `rgba(46, 25, 11, ${(0.56 * (1 - bd * 0.35)).toFixed(3)})`);
-    warmGrad.addColorStop(0.48, `rgba(22, 12, 7, ${(0.24 * (1 - bd * 0.35)).toFixed(3)})`);
-    warmGrad.addColorStop(1, 'rgba(3, 6, 10, 0)');
+    warmGrad.addColorStop(0, rgba(warmCol, (th ? 0.62 : 0.56) * (1 - bd * 0.35)));
+    warmGrad.addColorStop(0.48, rgba(lerpRgb(warmCol, [4, 4, 6], 0.55), 0.24 * (1 - bd * 0.35)));
+    warmGrad.addColorStop(1, rgba(skyTop, 0));
     ctx.fillStyle = warmGrad;
     ctx.fillRect(0, 0, w, h);
 
     // Subtle upper-right deep slate-teal ambient sheen
     const topRightR = Math.max(w, h) * 0.48;
     const trGrad = ctx.createRadialGradient(w * 0.88, h * 0.18, 10, w * 0.88, h * 0.18, topRightR);
-    trGrad.addColorStop(0, 'rgba(8, 28, 36, 0.30)');
-    trGrad.addColorStop(1, 'rgba(3, 6, 10, 0)');
+    trGrad.addColorStop(0, rgba(lerpRgb([8, 28, 36], rightWaveCol, th ? 0.25 : 0), 0.30));
+    trGrad.addColorStop(1, rgba(skyTop, 0));
     ctx.fillStyle = trGrad;
     ctx.fillRect(0, 0, w, h);
 
-    // Far-left dusty plum-magenta kiss entering the smoky wave
-    const plumR = Math.max(w * 0.28, 220);
-    const plumAlpha = (0.36 + od * 0.16 + dBreath * 0.14) * (1 - bd * 0.3);
+    // Far-left ambient wave entry glow
+    const plumR = Math.max(w * 0.30, 230);
+    const plumAlpha = (0.36 + od * 0.20 + dBreath * 0.20) * (1 - bd * 0.3);
     const plumGrad = ctx.createRadialGradient(0, waveCenterY, 4, 0, waveCenterY, plumR);
-    plumGrad.addColorStop(0, `rgba(128, 30, 100, ${plumAlpha.toFixed(3)})`);
-    plumGrad.addColorStop(0.5, `rgba(76, 20, 68, ${(plumAlpha * 0.34).toFixed(3)})`);
-    plumGrad.addColorStop(1, 'rgba(3, 6, 10, 0)');
+    plumGrad.addColorStop(0, rgba(leftWaveCol, plumAlpha));
+    plumGrad.addColorStop(0.5, rgba(lerpRgb(leftWaveCol, [12, 10, 18], 0.45), plumAlpha * 0.35));
+    plumGrad.addColorStop(1, rgba(skyTop, 0));
     ctx.fillStyle = plumGrad;
     ctx.fillRect(0, Math.max(0, waveCenterY - plumR), plumR, plumR * 2);
 
-    // Mid-right smoky petrol-teal caustic glow inside the wave folds
-    const tealR = Math.max(w * 0.34, 260);
-    const tealAlpha = (0.26 + od * 0.14 + dBreath * 0.14) * (1 - bd * 0.3);
+    // Mid-right ambient wave caustic glow
+    const tealR = Math.max(w * 0.36, 280);
+    const tealAlpha = (0.28 + od * 0.18 + dBreath * 0.20) * (1 - bd * 0.3);
     const tealGrad = ctx.createRadialGradient(
       w * 0.74,
       waveCenterY + 10,
@@ -438,9 +472,9 @@ export class SonyReactiveBackground {
       waveCenterY + 10,
       tealR,
     );
-    tealGrad.addColorStop(0, `rgba(20, 126, 144, ${tealAlpha.toFixed(3)})`);
-    tealGrad.addColorStop(0.52, `rgba(10, 74, 92, ${(tealAlpha * 0.31).toFixed(3)})`);
-    tealGrad.addColorStop(1, 'rgba(3, 6, 10, 0)');
+    tealGrad.addColorStop(0, rgba(rightWaveCol, tealAlpha));
+    tealGrad.addColorStop(0.52, rgba(lerpRgb(rightWaveCol, [6, 16, 22], 0.45), tealAlpha * 0.32));
+    tealGrad.addColorStop(1, rgba(skyTop, 0));
     ctx.fillStyle = tealGrad;
     ctx.fillRect(
       Math.max(0, w * 0.74 - tealR),
@@ -449,22 +483,23 @@ export class SonyReactiveBackground {
       tealR * 2,
     );
 
-    // Subtle decaying horizon light breath on BeatZ drop (replaces cartoonish neon rings)
-    if (dBreath > 0.01) {
-      const dbR = Math.max(w, h) * 0.44;
-      const dbGrad = ctx.createRadialGradient(w * 0.5, horizonY + 12, 8, w * 0.5, horizonY + 12, dbR);
-      dbGrad.addColorStop(0, `rgba(120, 185, 208, ${(dBreath * 0.18).toFixed(3)})`);
-      dbGrad.addColorStop(0.42, `rgba(98, 46, 94, ${(dBreath * 0.10).toFixed(3)})`);
-      dbGrad.addColorStop(1, 'rgba(3, 6, 10, 0)');
-      ctx.fillStyle = dbGrad;
-      ctx.fillRect(0, 0, w, h);
-    }
-
-    // 3. Smoky Frosted Multi-Fold Silk Wave (1-to-1 to wallpaper — ZERO sharp wireframe lines)
-    this.renderSmokySilkWave(ctx, w, h, waveCenterY, reducedEffects, od, bd, bu, dBreath);
+    // 3. Dedicated Low-Frequency Bass-Visualizer Rotating 3D Silk Waves + Edge-Weighted White Pulse
+    this.renderSmokySilkWave(
+      ctx,
+      w,
+      h,
+      waveCenterY,
+      reducedEffects,
+      od,
+      bd,
+      bu,
+      dBreath,
+      leftWaveCol,
+      rightWaveCol,
+    );
 
     // 4. Realistic Micro-Dust Motes (sharp tiny specks + soft out-of-focus dots, ZERO rings!)
-    this.renderMicroDust(ctx, w, h, reducedEffects, bd);
+    this.renderMicroDust(ctx, w, h, reducedEffects, bd, leftWaveCol, rightWaveCol);
 
     // 5. Soft hit ambient mist blooms (NO circle stroke rings)
     if (this.blooms.length > 0) {
@@ -486,7 +521,7 @@ export class SonyReactiveBackground {
 
     // 6. Subtle BeatZ overdrive atmospheric wisps & buildup vignette
     if (dyn?.active) {
-      if (!reducedEffects && od > 0.06) {
+      if (!reducedEffects && od > 0.05) {
         const cx = w * 0.5;
         ctx.save();
         ctx.lineWidth = 1;
@@ -494,10 +529,8 @@ export class SonyReactiveBackground {
           const x0 = cx + ws.side * ws.xNorm * w;
           const x1 = x0 + ws.side * ws.len;
           const y = ws.yNorm * h;
-          ctx.strokeStyle =
-            ws.tint === 0
-              ? `rgba(148, 206, 218, ${(od * 0.11).toFixed(3)})`
-              : `rgba(176, 98, 152, ${(od * 0.09).toFixed(3)})`;
+          const col = ws.tint === 0 ? lerpRgb([148, 206, 218], rightWaveCol, th ? 0.5 : 0) : lerpRgb([176, 98, 152], dropCol, th ? 0.5 : 0);
+          ctx.strokeStyle = rgba(col, od * 0.16);
           ctx.beginPath();
           ctx.moveTo(x0, y);
           ctx.lineTo(x1, y + ws.side * 6);
@@ -516,17 +549,17 @@ export class SonyReactiveBackground {
           Math.max(w, h) * 0.78,
         );
         vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
-        vig.addColorStop(1, `rgba(2, 3, 6, ${(bu * 0.38).toFixed(3)})`);
+        vig.addColorStop(1, `rgba(2, 3, 6, ${(bu * 0.42).toFixed(3)})`);
         ctx.fillStyle = vig;
         ctx.fillRect(0, 0, w, h);
 
-        const beamHalf = w * 0.42 * bu;
-        ctx.fillStyle = `rgba(235, 188, 92, ${(0.18 + bu * 0.34).toFixed(3)})`;
+        const beamHalf = w * 0.46 * bu;
+        ctx.fillStyle = `rgba(235, 188, 92, ${(0.22 + bu * 0.36).toFixed(3)})`;
         ctx.fillRect(w * 0.5 - beamHalf, horizonY - 2, beamHalf * 2, 2);
       }
     }
 
-    // 7. Tileable Analog Film Grain (gives the exact matte tactile wallpaper texture)
+    // 7. Tileable Analog Film Grain
     if (this.grainCanvas) {
       if (!this.grainPattern) {
         this.grainPattern = ctx.createPattern(this.grainCanvas, 'repeat');
@@ -541,10 +574,36 @@ export class SonyReactiveBackground {
       }
     }
 
-    // 8. Center-symmetrical 45-col (25 mobile) pixelated horizon equalizer + neon divider bar
-    this.renderHorizonEqualizer(ctx, w, horizonY, reducedEffects, od, bd, bu);
+    // 8. Cinematic Horizontal Anamorphic Horizon Lens Flare on BeatZ Drop (zero cheap circles!)
+    if (dBreath > 0.01) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const flareH = Math.max(24, 58 * dBreath);
+      const vFlare = ctx.createLinearGradient(0, horizonY - flareH, 0, horizonY + flareH);
+      vFlare.addColorStop(0, rgba(dropCol, 0));
+      vFlare.addColorStop(0.38, rgba(lerpRgb(dropCol, [225, 245, 255], 0.35), dBreath * 0.24));
+      vFlare.addColorStop(0.5, rgba([245, 250, 255], dBreath * 0.52));
+      vFlare.addColorStop(0.62, rgba(lerpRgb(rightWaveCol, [225, 245, 255], 0.3), dBreath * 0.24));
+      vFlare.addColorStop(1, rgba(rightWaveCol, 0));
+      ctx.fillStyle = vFlare;
+      ctx.fillRect(0, horizonY - flareH, w, flareH * 2);
 
-    // 9. Realistic subtle CRT horizontal sync-flicker tear lines on miss (NO giant colored blocks)
+      // Radiant razor core flash line across the full horizon
+      const coreGrad = ctx.createLinearGradient(0, 0, w, 0);
+      coreGrad.addColorStop(0, rgba(dropCol, dBreath * 0.55));
+      coreGrad.addColorStop(0.28, rgba([240, 248, 255], dBreath * 0.85));
+      coreGrad.addColorStop(0.5, rgba([255, 255, 255], dBreath * 0.96));
+      coreGrad.addColorStop(0.72, rgba([240, 248, 255], dBreath * 0.85));
+      coreGrad.addColorStop(1, rgba(rightWaveCol, dBreath * 0.55));
+      ctx.fillStyle = coreGrad;
+      ctx.fillRect(0, Math.floor(horizonY - 1.5), w, 3);
+      ctx.restore();
+    }
+
+    // 9. Edge-to-edge center-symmetrical pixelated horizon equalizer + neon divider bar
+    this.renderHorizonEqualizer(ctx, w, horizonY, reducedEffects, od, bd, bu, dBreath);
+
+    // 10. Realistic subtle CRT horizontal sync-flicker tear lines on miss
     if (!reducedEffects && this.glitchTimer > 0) {
       ctx.save();
       const lines = 2 + Math.floor(Math.random() * 2);
@@ -572,30 +631,52 @@ export class SonyReactiveBackground {
     bd: number,
     bu: number,
     dBreath: number,
+    leftWaveCol: RgbColor,
+    rightWaveCol: RgbColor,
   ): void {
     const layerCount = reducedEffects ? 5 : 8;
     const step = Math.max(12, Math.floor(w / 72));
-    const ampScale = (1 + this.smoothBass * 0.24 + od * 0.16 + dBreath * 0.14) * (1 - bd * 0.28);
-    const waveAlphaScale = (1 + od * 0.14 + dBreath * 0.22) * (1 - bd * 0.28);
+    const bp = this.bassPower;
+    const odWaveBoost = 1 + od * 0.35 + dBreath * 0.25;
+    const waveAlphaScale = (0.86 + bp * 0.34 + od * 0.22 + dBreath * 0.28) * (1 - bd * 0.28);
 
-    // Horizontal smoky color-tint gradient matching wallpaper (plum -> silver-slate -> petrol-teal)
+    // Dedicated bass-reactive vertical spread & amplitude:
+    // calm tight single band with no bass -> wide rotating 3D folds on heavy bass!
+    const layerSpread = lerpVal(10, 118, bp) * (1 + od * 0.22);
+    const baseAmp = lerpVal(4, 52, bp) * odWaveBoost;
+
+    // Edge-weighted white bass light pulse (strongest at screen edges, fading smoothly to center)
+    const whitePulse =
+      clamp01(this.bassDrive * 0.62 + this.bassPunch * 1.55 + dBreath * 0.72) *
+      (reducedEffects ? 0.45 : 1.0);
+    const edgeWhiteGrad = ctx.createLinearGradient(0, 0, w, 0);
+    edgeWhiteGrad.addColorStop(0.0, `rgba(255, 255, 255, ${(whitePulse * 0.62).toFixed(3)})`);
+    edgeWhiteGrad.addColorStop(0.18, `rgba(242, 248, 255, ${(whitePulse * 0.34).toFixed(3)})`);
+    edgeWhiteGrad.addColorStop(0.36, `rgba(232, 242, 252, ${(whitePulse * 0.08).toFixed(3)})`);
+    edgeWhiteGrad.addColorStop(0.50, `rgba(232, 242, 252, ${(whitePulse * 0.015).toFixed(3)})`);
+    edgeWhiteGrad.addColorStop(0.64, `rgba(232, 242, 252, ${(whitePulse * 0.08).toFixed(3)})`);
+    edgeWhiteGrad.addColorStop(0.82, `rgba(242, 248, 255, ${(whitePulse * 0.34).toFixed(3)})`);
+    edgeWhiteGrad.addColorStop(1.0, `rgba(255, 255, 255, ${(whitePulse * 0.62).toFixed(3)})`);
+
+    // Horizontal color-tint gradient matching wallpaper (or track cover art theme)
     const tintGrad = ctx.createLinearGradient(0, 0, w, 0);
-    tintGrad.addColorStop(0, rgba([158, 56, 128], 0.85));
-    tintGrad.addColorStop(0.18, rgba([136, 148, 166], 0.82));
-    tintGrad.addColorStop(0.46, rgba([168, 188, 204], 0.90));
-    tintGrad.addColorStop(0.68, rgba([66, 154, 172], 0.92));
-    tintGrad.addColorStop(1, rgba([52, 134, 154], 0.82));
+    tintGrad.addColorStop(0, rgba(lerpRgb(leftWaveCol, [215, 195, 220], 0.2), 0.88));
+    tintGrad.addColorStop(0.20, rgba([136, 148, 166], 0.78));
+    tintGrad.addColorStop(0.48, rgba([168, 188, 204], 0.86));
+    tintGrad.addColorStop(0.72, rgba(lerpRgb(rightWaveCol, [180, 228, 238], 0.22), 0.92));
+    tintGrad.addColorStop(1, rgba(lerpRgb(rightWaveCol, [160, 210, 228], 0.15), 0.84));
 
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
 
     for (let layer = 0; layer < layerCount; layer++) {
       const frac = layer / Math.max(1, layerCount - 1);
-      const yBase = waveCenterY - 38 + frac * 76;
+      const yBase = waveCenterY + (frac - 0.5) * layerSpread;
       const baseFreq = 0.0021 + layer * 0.00038;
-      const speed = this.time * (0.24 + layer * 0.045);
+      const dir = layer % 2 === 0 ? 1 : -1;
+      const driftSpeed = this.waveDriftPhase * (0.72 + layer * 0.12);
       const phase = layer * 1.18 + this.smoothBrightness * 0.55;
-      const amp = (16 + frac * 14) * ampScale;
+      const amp = baseAmp * (0.58 + frac * 0.55);
 
       const xs = this.waveXs;
       const topYs = this.waveTopYs;
@@ -605,36 +686,35 @@ export class SonyReactiveBackground {
       botYs.length = 0;
 
       for (let x = -24; x <= w + 24 + step; x += step) {
-        // 4-octave organic wave displacement for authentic frosted silk crinkles
-        const o1 = Math.sin(x * baseFreq + speed + phase);
-        const o2 = 0.45 * Math.sin(x * (baseFreq * 1.83) - speed * 0.68 + phase * 1.4);
-        const o3 = 0.22 * Math.sin(x * (baseFreq * 3.17) + speed * 0.92 + layer * 2.1);
-        const o4 = 0.10 * Math.sin(x * (baseFreq * 5.10) - speed * 1.18 + layer * 0.9);
+        // 4-octave organic wave displacement driven directly by bass drift phase
+        const o1 = Math.sin(x * baseFreq + driftSpeed + phase);
+        const o2 = 0.45 * Math.sin(x * (baseFreq * 1.83) - driftSpeed * 0.72 + phase * 1.4);
+        const o3 = 0.22 * Math.sin(x * (baseFreq * 3.17) + driftSpeed * 0.95 + layer * 2.1);
+        const o4 = 0.10 * Math.sin(x * (baseFreq * 5.10) - driftSpeed * 1.18 + layer * 0.9);
         const disp = (o1 + o2 + o3 + o4) * amp;
 
-        const pinch =
-          0.56 +
-          0.44 * Math.sin(x * baseFreq * 1.42 - speed * 0.45 + layer * 1.7) +
-          0.16 * Math.cos(x * baseFreq * 2.9 + speed * 0.3);
-        const thick = (24 + frac * 48 + this.smoothBass * 10) * Math.max(0.32, pinch);
+        // Counter-rotating 3D silk twist swells dramatically when heavy bass hits!
+        const twistArg = x * (baseFreq * 1.55) + dir * this.waveTwistPhase + layer * 1.7;
+        const twist = 0.52 + 0.48 * Math.sin(twistArg) + 0.16 * Math.cos(twistArg * 1.7);
+        const baseThick = lerpVal(13 + frac * 14, 28 + frac * 54, bp) + this.bassPunch * 18;
+        const thick = baseThick * Math.max(0.28, twist);
 
         xs.push(x);
-        topYs.push(yBase + disp - thick * 0.35);
-        botYs.push(yBase + disp + thick * 0.65);
+        topYs.push(yBase + disp - thick * 0.38);
+        botYs.push(yBase + disp + thick * 0.62);
       }
 
-      // Soft 4-stop feathered vertical gradient (0% -> misty ridge -> smoky body -> 0%)
-      const vGrad = ctx.createLinearGradient(0, yBase - amp - 32, 0, yBase + amp + 76);
+      const vGrad = ctx.createLinearGradient(0, yBase - amp - 30, 0, yBase + amp + 76);
       const peakA = (0.11 + (1 - Math.abs(frac - 0.35)) * 0.07) * waveAlphaScale;
       const bodyA = (0.05 + (1 - frac) * 0.04) * waveAlphaScale;
 
-      const sheetTint =
+      const sheetTint: RgbColor =
         frac < 0.25
-          ? lerpRgb([184, 206, 222], [218, 178, 206], od * 0.22)
+          ? lerpRgb([184, 206, 222], leftWaveCol, this.theme ? 0.32 : 0.16 + od * 0.14)
           : frac > 0.68
-            ? lerpRgb([118, 162, 178], [160, 128, 164], od * 0.18)
-            : [152, 176, 194] as [number, number, number];
-      const warmLift = bu > 0.1 ? lerpRgb(sheetTint, [214, 186, 152], bu * 0.18) : sheetTint;
+            ? lerpRgb([118, 162, 178], rightWaveCol, this.theme ? 0.36 : 0.18 + od * 0.12)
+            : [152, 176, 194];
+      const warmLift = bu > 0.1 ? lerpRgb(sheetTint, [218, 190, 152], bu * 0.18) : sheetTint;
 
       vGrad.addColorStop(0, rgba(warmLift, 0));
       vGrad.addColorStop(0.20, rgba(warmLift, peakA));
@@ -653,30 +733,45 @@ export class SonyReactiveBackground {
       ctx.fillStyle = vGrad;
       ctx.fill();
 
-      // Delicate feathered mist ridge strictly on the 2 primary folds (NO sharp opaque strokes!)
+      // Edge-weighted white bass light pulse illuminating outer wings of every twisting wave sheet
+      if (whitePulse > 0.025) {
+        ctx.globalAlpha = 0.28 + (layer === 1 || layer === 3 ? 0.28 : 0.12);
+        ctx.fillStyle = edgeWhiteGrad;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      // Delicate feathered mist ridge + edge-weighted white crest highlight on primary folds
       if (layer === 1 || layer === 3) {
         ctx.beginPath();
-        ctx.moveTo(xs[0], topYs[0] + 6);
+        ctx.moveTo(xs[0], topYs[0] + 5);
         for (let i = 1; i < xs.length; i++) {
-          ctx.lineTo(xs[i], topYs[i] + 6);
+          ctx.lineTo(xs[i], topYs[i] + 5);
         }
         ctx.strokeStyle = tintGrad;
         ctx.globalAlpha = 0.055 * waveAlphaScale;
         ctx.lineWidth = 3.5;
         ctx.stroke();
 
-        ctx.globalAlpha = 0.11 * waveAlphaScale;
+        ctx.globalAlpha = 0.12 * waveAlphaScale;
         ctx.lineWidth = 1.2;
         ctx.stroke();
+
+        if (whitePulse > 0.03) {
+          ctx.strokeStyle = edgeWhiteGrad;
+          ctx.globalAlpha = Math.min(0.92, 0.55 + whitePulse * 0.45);
+          ctx.lineWidth = 1.8 + this.bassPunch * 2.0;
+          ctx.stroke();
+        }
         ctx.globalAlpha = 1;
       }
     }
 
-    // Soft drifting teal caustic pools nestled inside the wave folds
+    // Soft drifting caustic pools nestled inside the wave folds
     const pools = [
-      { cx: w * (0.46 + 0.025 * Math.sin(this.time * 0.2)), cy: waveCenterY - 8, r: 95, c: [28, 128, 146] as [number, number, number], a: 0.11 },
-      { cx: w * (0.76 + 0.03 * Math.cos(this.time * 0.17)), cy: waveCenterY + 6, r: 120, c: [22, 134, 152] as [number, number, number], a: 0.13 },
-      { cx: w * (0.08 + 0.02 * Math.sin(this.time * 0.22)), cy: waveCenterY + 2, r: 105, c: [122, 38, 102] as [number, number, number], a: 0.11 },
+      { cx: w * (0.46 + 0.03 * Math.sin(this.waveDriftPhase * 0.35)), cy: waveCenterY - 8, r: 95 + bp * 32, c: rightWaveCol, a: 0.11 },
+      { cx: w * (0.76 + 0.035 * Math.cos(this.waveDriftPhase * 0.28)), cy: waveCenterY + 6, r: 120 + bp * 40, c: rightWaveCol, a: 0.14 },
+      { cx: w * (0.08 + 0.025 * Math.sin(this.waveDriftPhase * 0.4)), cy: waveCenterY + 2, r: 105 + bp * 36, c: leftWaveCol, a: 0.13 },
     ];
     for (const pool of pools) {
       const pg = ctx.createRadialGradient(pool.cx, pool.cy, 0, pool.cx, pool.cy, pool.r);
@@ -687,17 +782,17 @@ export class SonyReactiveBackground {
       ctx.fillRect(pool.cx - pool.r, pool.cy - pool.r, pool.r * 2, pool.r * 2);
     }
 
-    // Seamless horizontal color-grade wash over the wave band (feathered vertically so zero hard edge!)
-    const bandTop = Math.max(0, waveCenterY - 96);
-    const bandBot = Math.min(h, waveCenterY + 112);
+    // Seamless feathered horizontal color-grade wash over the wave band
+    const bandHalf = 86 + layerSpread * 0.42;
+    const bandTop = Math.max(0, waveCenterY - bandHalf);
+    const bandBot = Math.min(h, waveCenterY + bandHalf + 18);
     const bandH = bandBot - bandTop;
     if (bandH > 10) {
-      // Mask tintGrad cleanly using per-slice feathered alpha bands
       const sliceSteps = 12;
       const sliceH = bandH / sliceSteps;
       for (let k = 0; k < sliceSteps; k++) {
         const vNorm = (k + 0.5) / sliceSteps;
-        const env = Math.sin(vNorm * Math.PI); // smooth 0 -> 1 -> 0 vertical bell
+        const env = Math.sin(vNorm * Math.PI);
         ctx.globalAlpha = 0.16 * env * env * waveAlphaScale;
         ctx.fillStyle = tintGrad;
         ctx.fillRect(0, bandTop + k * sliceH, w, sliceH + 1);
@@ -714,9 +809,13 @@ export class SonyReactiveBackground {
     h: number,
     reducedEffects: boolean,
     bd: number,
+    leftWaveCol: RgbColor,
+    rightWaveCol: RgbColor,
   ): void {
     const count = reducedEffects ? 40 : this.dust.length;
     const alphaScale = 1 - bd * 0.25;
+    const leftTint = lerpRgb([226, 188, 214], leftWaveCol, this.theme ? 0.35 : 0);
+    const rightTint = lerpRgb([178, 224, 236], rightWaveCol, this.theme ? 0.35 : 0);
 
     ctx.save();
     for (let i = 0; i < count; i++) {
@@ -725,11 +824,9 @@ export class SonyReactiveBackground {
       const py = p.y * h;
       const twinkle = 0.78 + 0.22 * Math.sin(this.time * 1.4 + p.phase);
       const a = p.alpha * twinkle * alphaScale;
-      const col: [number, number, number] =
-        p.tint === 1 ? [226, 188, 214] : p.tint === 2 ? [178, 224, 236] : [220, 231, 239];
+      const col: RgbColor = p.tint === 1 ? leftTint : p.tint === 2 ? rightTint : [220, 231, 239];
 
       if (p.soft) {
-        // Genuine out-of-focus camera bokeh dot (smooth fade to 0 — ZERO ring/border!)
         const rg = ctx.createRadialGradient(px, py, 0, px, py, p.radius);
         rg.addColorStop(0, rgba(col, a));
         rg.addColorStop(0.55, rgba(col, a * 0.35));
@@ -737,7 +834,6 @@ export class SonyReactiveBackground {
         ctx.fillStyle = rg;
         ctx.fillRect(px - p.radius, py - p.radius, p.radius * 2, p.radius * 2);
       } else {
-        // Crisp tiny film dust speck
         ctx.fillStyle = rgba(col, a);
         ctx.beginPath();
         ctx.arc(px, py, p.radius, 0, Math.PI * 2);
@@ -755,13 +851,16 @@ export class SonyReactiveBackground {
     od: number,
     bd: number,
     bu: number,
+    dBreath: number,
   ): void {
     const isNarrow = w < 640;
-    const colCount = isNarrow ? 25 : 45;
-    const padX = 2;
+    // Edge-to-edge odd column count starting strictly at x = 0 and ending strictly at x = w
+    const colCount = isNarrow
+      ? Math.max(25, Math.min(35, Math.floor(w / 13) | 1))
+      : Math.max(55, Math.min(89, Math.floor(w / 22) | 1));
     const colGap = isNarrow ? 2 : 3;
-    const stepX = (w - padX * 2 + colGap) / colCount;
-    const colW = Math.max(3, Math.round(stepX - colGap));
+    const stepX = (w + colGap) / colCount;
+    const colW = Math.max(3, Math.ceil(stepX - colGap));
     const center = (colCount - 1) * 0.5;
 
     const baseY = Math.floor(horizonY - 4);
@@ -772,30 +871,34 @@ export class SonyReactiveBackground {
     const hlH = segH >= 6 ? 2 : 1;
     const hlInset = colW >= 8 ? 2 : 1;
 
-    // Clean sapphire/cerulean/ice-cyan palette harmonized with the moody obsidian wallpaper
-    const normalLow: [number, number, number] = [14, 62, 114];
-    const normalMid: [number, number, number] = [32, 154, 240];
-    const normalHigh: [number, number, number] = [82, 228, 255];
-    const normalPeak: [number, number, number] = [212, 255, 255];
+    const th = this.theme;
+    const normalLow: RgbColor = th ? th.eqLow : [14, 62, 114];
+    const normalMid: RgbColor = th ? th.eqMid : [32, 154, 240];
+    const normalHigh: RgbColor = th ? th.eqHigh : [82, 228, 255];
+    const normalPeak: RgbColor = [220, 252, 255];
 
-    const odLow: [number, number, number] = [34, 48, 92];
-    const odMid: [number, number, number] = [148, 62, 146];
-    const odHigh: [number, number, number] = [198, 92, 186];
-    const odPeak: [number, number, number] = [232, 246, 252];
+    const odLow: RgbColor = th ? lerpRgb(th.eqLow, th.secondary, 0.35) : [34, 48, 92];
+    const odMid: RgbColor = th ? th.dropAccent : [148, 62, 146];
+    const odHigh: RgbColor = th ? lerpRgb(th.dropAccent, [255, 220, 245], 0.32) : [198, 92, 186];
+    const odPeak: RgbColor = [238, 248, 255];
 
-    const trailBase: [number, number, number] = lerpRgb([18, 86, 102], [74, 42, 86], od * 0.55);
+    const trailBase: RgbColor = lerpRgb(
+      th ? lerpRgb(th.eqLow, [24, 52, 66], 0.4) : [18, 86, 102],
+      odMid,
+      od * 0.45,
+    );
     const alphaScale = (reducedEffects ? 0.78 : 1.0) * (1 - bd * 0.28);
 
     ctx.save();
 
     for (let i = 0; i < colCount; i++) {
-      // Symmetrical center-outward mapping: bass in center, mids/highs cascade to both edges
       const distNorm = Math.abs(i - center) / Math.max(1, center);
       const bandIdx = Math.min(EQ_HALF_BANDS - 1, Math.round(distNorm * (EQ_HALF_BANDS - 1)));
       const level = this.eqLevels[bandIdx];
       const activeSlots = Math.round(level * EQ_SLOTS);
       const rowOff = bandIdx * EQ_SLOTS;
-      const bx = Math.round(padX + i * stepX);
+      const bx = Math.floor(i * stepX);
+      const drawW = i === colCount - 1 ? Math.max(colW, w - bx) : colW;
       const isAltOdCol = bandIdx % 2 === 1;
 
       for (let s = 0; s < EQ_SLOTS; s++) {
@@ -808,18 +911,17 @@ export class SonyReactiveBackground {
           if (glow >= 0.04) {
             const trailAlpha = glow * 0.44 * (0.45 + 0.55 * hFrac) * alphaScale;
             ctx.fillStyle = rgba(trailBase, trailAlpha);
-            ctx.fillRect(bx, sy, colW, segH);
+            ctx.fillRect(bx, sy, drawW, segH);
           }
           continue;
         }
 
-        // 4-stop vertical phosphor gradient from deep sapphire base to incandescent cyan-white peak
         const cLow = lerpRgb(normalLow, odLow, od);
-        const cMid = lerpRgb(normalMid, isAltOdCol ? odMid : [44, 152, 188], od);
-        const cHigh = lerpRgb(normalHigh, isAltOdCol ? odHigh : [96, 214, 232], od);
+        const cMid = lerpRgb(normalMid, isAltOdCol ? odMid : normalMid, od);
+        const cHigh = lerpRgb(normalHigh, isAltOdCol ? odHigh : normalHigh, od);
         const cPeak = lerpRgb(normalPeak, odPeak, od);
 
-        let segCol: [number, number, number];
+        let segCol: RgbColor;
         if (hFrac < 0.48) {
           segCol = lerpRgb(cLow, cMid, hFrac / 0.48);
         } else if (hFrac < 0.80) {
@@ -835,54 +937,65 @@ export class SonyReactiveBackground {
 
         const segAlpha = (0.60 + hFrac * 0.34) * alphaScale;
         ctx.fillStyle = rgba(segCol, segAlpha);
-        ctx.fillRect(bx, sy, colW, segH);
+        ctx.fillRect(bx, sy, drawW, segH);
 
-        // Chunky 8-bit pixel brick shading: inner top highlight + glint + dark bottom rim
-        const hlW = Math.max(1, colW - hlInset * 2);
+        const hlW = Math.max(1, drawW - hlInset * 2);
         ctx.fillStyle = `rgba(255, 255, 255, ${((0.19 + hFrac * 0.24) * alphaScale).toFixed(3)})`;
         ctx.fillRect(bx + hlInset, sy, hlW, hlH);
 
-        const glintW = Math.min(2, colW);
+        const glintW = Math.min(2, drawW);
         ctx.fillStyle = `rgba(255, 255, 255, ${((0.32 + hFrac * 0.26) * alphaScale).toFixed(3)})`;
         ctx.fillRect(bx, sy, glintW, 1);
 
         ctx.fillStyle = `rgba(2, 6, 14, ${(0.46 * alphaScale).toFixed(3)})`;
-        ctx.fillRect(bx, sy + segH - 1, colW, 1);
+        ctx.fillRect(bx, sy + segH - 1, drawW, 1);
       }
 
-      // Faint 2-brick mirrored horizon reflection softly below the divider bar
       const reflAlphas = [0.07, 0.03];
       const reflCount = Math.min(2, activeSlots);
       const reflCol = lerpRgb(normalLow, odMid, od * 0.45);
       for (let s = 0; s < reflCount; s++) {
         const sy = Math.floor(horizonY + 4 + s * segPitch);
         ctx.fillStyle = rgba(reflCol, reflAlphas[s] * alphaScale);
-        ctx.fillRect(bx, sy, colW, Math.max(3, segH - 1));
+        ctx.fillRect(bx, sy, drawW, Math.max(3, segH - 1));
       }
     }
 
     // Full-width neon horizon divider bar anchoring the equalizer base to the top of the road
     const barY = Math.floor(horizonY);
-    const barCol: [number, number, number] = lerpRgb(
-      lerpRgb([48, 224, 255], [235, 184, 82], bu * 0.8),
-      [212, 82, 182],
-      od * 0.85,
+    const barBase: RgbColor = th ? th.railAccent : [48, 224, 255];
+    const barDrop: RgbColor = th ? th.dropAccent : [212, 82, 182];
+    const barCol: RgbColor = lerpRgb(
+      lerpRgb(barBase, [235, 184, 82], bu * 0.8),
+      barDrop,
+      od * 0.88,
     );
-    const barFinal: [number, number, number] = lerpRgb(barCol, [88, 138, 178], bd * 0.55);
+    const barFinal: RgbColor = lerpRgb(barCol, [88, 138, 178], bd * 0.55);
 
     ctx.fillStyle = 'rgba(3, 6, 14, 0.94)';
     ctx.fillRect(0, barY - 4, w, 6);
 
-    ctx.fillStyle = rgba(barFinal, (0.22 + od * 0.12 + bu * 0.10) * (1 - bd * 0.35));
-    ctx.fillRect(0, barY - 5, w, 10);
+    ctx.fillStyle = rgba(barFinal, (0.24 + od * 0.16 + bu * 0.10 + dBreath * 0.22) * (1 - bd * 0.35));
+    ctx.fillRect(0, barY - 6, w, 12);
 
-    ctx.fillStyle = rgba(barFinal, 0.90 - bd * 0.25);
+    // Subtle realistic CRT RGB convergence split on BeatZ drop impact
+    if (!reducedEffects && dBreath > 0.05) {
+      const split = Math.round(2.5 * dBreath);
+      if (split >= 1) {
+        ctx.fillStyle = `rgba(255, 68, 108, ${(dBreath * 0.55).toFixed(3)})`;
+        ctx.fillRect(0, barY - 2 - split, w, 2);
+        ctx.fillStyle = `rgba(72, 228, 255, ${(dBreath * 0.55).toFixed(3)})`;
+        ctx.fillRect(0, barY - 2 + split, w, 2);
+      }
+    }
+
+    ctx.fillStyle = rgba(barFinal, 0.92 - bd * 0.25);
     ctx.fillRect(0, barY - 2, w, 2);
 
-    ctx.fillStyle = `rgba(230, 252, 255, ${(0.82 - bd * 0.35).toFixed(3)})`;
+    ctx.fillStyle = `rgba(235, 252, 255, ${(0.84 - bd * 0.35).toFixed(3)})`;
     ctx.fillRect(0, barY - 2, w, 1);
 
-    ctx.fillStyle = rgba(barFinal, 0.32 - bd * 0.15);
+    ctx.fillStyle = rgba(barFinal, 0.34 - bd * 0.15);
     for (let tx = 4; tx < w; tx += 16) {
       ctx.fillRect(tx, barY + 1, 4, 1);
     }

@@ -531,6 +531,34 @@ body {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cover-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border: 2px solid rgba(255, 255, 255, 0.65);
+  image-rendering: pixelated;
+  flex-shrink: 0;
+}
+
+.cover-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.cover-swatch {
+  width: 10px;
+  height: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  display: inline-block;
 }
 
 .track-status.is-ready {

@@ -72,12 +72,28 @@ export interface Settings {
   proxyUrl: string;
 }
 
+export type RgbColor = [number, number, number];
+
+export interface TrackColorTheme {
+  primary: RgbColor;
+  secondary: RgbColor;
+  warmShadow: RgbColor;
+  bgTint: RgbColor;
+  eqLow: RgbColor;
+  eqMid: RgbColor;
+  eqHigh: RgbColor;
+  railAccent: RgbColor;
+  dropAccent: RgbColor;
+  previewUrl?: string;
+}
+
 export interface AudioSourceInfo {
   trackId: string;
   title: string;
   sourceType: 'url' | 'file' | 'demo';
   duration: number;
   sampleRate: number;
+  coverTheme?: TrackColorTheme;
 }
 
 export interface GameStats {

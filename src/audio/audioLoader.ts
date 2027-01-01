@@ -1,4 +1,9 @@
-import type { AudioSourceInfo } from '../types/game';
+import type { AudioSourceInfo, TrackColorTheme } from '../types/game';
+import {
+  extractCoverThemeFromBlob,
+  extractEmbeddedCoverFromBuffer,
+  fetchCoverThemeFromUrl,
+} from './coverPalette';
 
 export interface LoadedAudio {
   buffer: AudioBuffer;
@@ -23,6 +28,7 @@ const PROXY_EXTRACTABLE_DOMAINS: Array<{ match: string; name: string }> = [
   { match: 'youtu.be', name: 'YouTube' },
   { match: 'music.youtube.com', name: 'YouTube Music' },
   { match: 'soundcloud.com', name: 'SoundCloud' },
+  { match: 'snd.sc', name: 'SoundCloud' },
   { match: 'bandcamp.com', name: 'Bandcamp' },
   { match: 'vimeo.com', name: 'Vimeo' },
   { match: 'dailymotion.com', name: 'Dailymotion' },
@@ -137,6 +143,7 @@ async function decodeAndBuildLoaded(
   trackId: string,
   title: string,
   sourceType: 'url' | 'file',
+  coverTheme?: TrackColorTheme,
 ): Promise<LoadedAudio> {
   if (data.byteLength < 64) {
     throw new AudioLoadError(
@@ -170,6 +177,7 @@ async function decodeAndBuildLoaded(
       sourceType,
       duration: buffer.duration,
       sampleRate: buffer.sampleRate,
+      ...(coverTheme ? { coverTheme } : {}),
     },
   };
 }
@@ -211,8 +219,21 @@ async function fetchViaProxy(
     }
   }
 
+  const headerThumb = res.headers.get('x-track-thumbnail');
+  let coverTheme: TrackColorTheme | undefined;
+  if (headerThumb) {
+    try {
+      const thumbUrl = decodeURIComponent(headerThumb).trim();
+      if (thumbUrl) {
+        coverTheme = (await fetchCoverThemeFromUrl(thumbUrl, proxyBase)) ?? undefined;
+      }
+    } catch {
+      coverTheme = undefined;
+    }
+  }
+
   const data = await res.arrayBuffer();
-  return decodeAndBuildLoaded(data, audioCtx, `url:${targetUrl}`, title, 'url');
+  return decodeAndBuildLoaded(data, audioCtx, `url:${targetUrl}`, title, 'url', coverTheme);
 }
 
 export async function loadAudioFromUrl(
@@ -312,11 +333,21 @@ export async function loadAudioFromFile(
   const data = await file.arrayBuffer();
   const cleanName =
     file.name.replace(/\.(mp3|ogg|wav|m4a|flac|webm|aac)$/i, '').trim() || 'Локальный трек';
+  let coverTheme: TrackColorTheme | undefined;
+  try {
+    const coverBlob = extractEmbeddedCoverFromBuffer(data);
+    if (coverBlob) {
+      coverTheme = (await extractCoverThemeFromBlob(coverBlob)) ?? undefined;
+    }
+  } catch {
+    coverTheme = undefined;
+  }
   return decodeAndBuildLoaded(
     data,
     audioCtx,
     `file:${file.name}:${file.size}:${file.lastModified}`,
     cleanName,
     'file',
+    coverTheme,
   );
 }

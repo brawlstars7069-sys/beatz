@@ -15,7 +15,11 @@ import {
   type RoadGeometry,
 } from '../gameplay/perspective';
 import { formatKeyLabel } from '../storage/settingsStore';
-import type { Chart, DynamicVisualState, JudgeFeedback } from '../types/game';
+import type { Chart, DynamicVisualState, JudgeFeedback, RgbColor, TrackColorTheme } from '../types/game';
+
+function rgbStr(c: RgbColor, a = 1): string {
+  return a >= 0.999 ? `rgb(${c[0]}, ${c[1]}, ${c[2]})` : `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+}
 
 interface HitParticle {
   x: number;
@@ -60,9 +64,9 @@ export class HighwayRenderer {
   }
 
   public triggerDropImpact(strength: number, reducedEffects: boolean): void {
-    const s = Math.max(0.3, Math.min(1.1, strength));
-    this.trauma = Math.min(1, this.trauma + (reducedEffects ? 0 : 0.34 * s));
-    this.dropPulse = reducedEffects ? 0.2 : Math.min(1, Math.max(this.dropPulse, s));
+    const s = Math.max(0.35, Math.min(1.15, strength));
+    this.trauma = Math.min(1, this.trauma + (reducedEffects ? 0 : 0.44 * s));
+    this.dropPulse = reducedEffects ? 0.22 : Math.min(1, Math.max(this.dropPulse, s));
   }
 
   public addLaneFeedback(fb: JudgeFeedback, geom: RoadGeometry, reducedEffects: boolean): void {
@@ -189,6 +193,8 @@ export class HighwayRenderer {
     keybinds: [string, string, string, string],
     beatEnergy: number,
     dyn?: DynamicVisualState,
+    theme?: TrackColorTheme | null,
+    reducedEffects = false,
   ): void {
     const approachSec = APPROACH_TIME_SEC[chart.difficulty];
     const dynActive = Boolean(dyn?.active);
@@ -305,22 +311,41 @@ export class HighwayRenderer {
       }
     }
 
-    // 3. Lane dividers and dynamic glowing road rails
-    let outerRailColor = '#00f5ff';
-    let outerRailGlow: string | null = null;
+    // 3. Lane dividers and dynamic glowing road rails (cover-art color-graded when available)
+    const normalRailRgb: RgbColor = theme ? theme.railAccent : [0, 245, 255];
+    const dropRailRgb: RgbColor = theme ? theme.dropAccent : [255, 43, 214];
+    let outerRailColor = rgbStr(normalRailRgb);
+    let outerRailGlow: string | null = theme ? rgbStr(normalRailRgb, 0.22) : null;
     if (dynActive) {
       if (secKind === 'breakdown') {
         outerRailColor = 'rgba(100, 165, 235, 0.55)';
+        outerRailGlow = null;
       } else if (secKind === 'buildup') {
         outerRailColor = dyn!.buildupProgress > 0.55 ? '#ffae42' : '#ff55bb';
-        outerRailGlow = 'rgba(255, 174, 66, 0.42)';
+        outerRailGlow = 'rgba(255, 174, 66, 0.44)';
       } else if (secKind === 'surge') {
-        outerRailColor = '#5cf2ff';
-        outerRailGlow = 'rgba(130, 88, 255, 0.45)';
+        outerRailColor = rgbStr(normalRailRgb);
+        outerRailGlow = rgbStr(dropRailRgb, 0.42);
       } else if (secKind === 'drop') {
-        outerRailColor = this.dropPulse > 0.25 ? '#ffcf33' : '#ff2bd6';
-        outerRailGlow = 'rgba(255, 43, 214, 0.52)';
+        outerRailColor = this.dropPulse > 0.30 ? '#ffe588' : rgbStr(dropRailRgb);
+        outerRailGlow = rgbStr(dropRailRgb, 0.48 + this.dropPulse * 0.28);
       }
+    }
+
+    // Translucent inner side-edge energy bleed along dark road glass during BeatZ OVERDRIVE
+    if (dynActive && secKind === 'drop') {
+      const bleedAlpha = (0.14 + beatEnergy * 0.14 + this.dropPulse * 0.22) * (reducedEffects ? 0.45 : 1);
+      const qLeft = getLaneQuad(geom, 0, botFactor, 0, 0);
+      const leftGrad = ctx.createLinearGradient(qLeft.bl.x, 0, qLeft.br.x, 0);
+      leftGrad.addColorStop(0, rgbStr(dropRailRgb, bleedAlpha));
+      leftGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      this.drawQuad(ctx, qLeft, leftGrad);
+
+      const qRight = getLaneQuad(geom, LANE_COUNT - 1, botFactor, 0, 0);
+      const rightGrad = ctx.createLinearGradient(qRight.br.x, 0, qRight.bl.x, 0);
+      rightGrad.addColorStop(0, rgbStr(dropRailRgb, bleedAlpha));
+      rightGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      this.drawQuad(ctx, qRight, rightGrad);
     }
 
     for (let l = 0; l <= LANE_COUNT; l++) {
@@ -334,7 +359,25 @@ export class HighwayRenderer {
         ctx.moveTo(xTop, topSpan.y);
         ctx.lineTo(xBot, botSpan.y);
         ctx.strokeStyle = outerRailGlow;
-        ctx.lineWidth = 10 + this.dropPulse * 6;
+        ctx.lineWidth = 10 + this.dropPulse * 9;
+        ctx.stroke();
+      }
+
+      // Subtle horizontal RGB chromatic rail split right on BeatZ drop impact
+      if (isOuter && dynActive && !reducedEffects && this.dropPulse > 0.08) {
+        const split = 2.5 * this.dropPulse;
+        ctx.beginPath();
+        ctx.moveTo(xTop - split, topSpan.y);
+        ctx.lineTo(xBot - split, botSpan.y);
+        ctx.strokeStyle = `rgba(255, 68, 108, ${(0.45 * this.dropPulse).toFixed(3)})`;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(xTop + split, topSpan.y);
+        ctx.lineTo(xBot + split, botSpan.y);
+        ctx.strokeStyle = `rgba(72, 228, 255, ${(0.45 * this.dropPulse).toFixed(3)})`;
+        ctx.lineWidth = 2.5;
         ctx.stroke();
       }
 
@@ -363,12 +406,12 @@ export class HighwayRenderer {
     const hitSpan = getRoadSpanAt(geom, 1);
     const hitLeft = geom.centerX - hitSpan.halfWidth;
     const hitRight = geom.centerX + hitSpan.halfWidth;
-    const hitGlowH = 12 + beatEnergy * 8 + (dynActive ? this.dropPulse * 10 : 0);
+    const hitGlowH = 12 + beatEnergy * (dynActive && secKind === 'drop' ? 14 : 8) + (dynActive ? this.dropPulse * 14 : 0);
 
     ctx.fillStyle =
       dynActive && secKind === 'drop'
-        ? `rgba(255, 43, 214, ${(0.28 + this.dropPulse * 0.22).toFixed(3)})`
-        : 'rgba(0, 245, 255, 0.24)';
+        ? rgbStr(dropRailRgb, 0.30 + beatEnergy * 0.14 + this.dropPulse * 0.26)
+        : rgbStr(normalRailRgb, 0.24);
     ctx.fillRect(hitLeft - 6, geom.hitLineY - hitGlowH * 0.5, hitSpan.halfWidth * 2 + 12, hitGlowH);
 
     // Per-lane hit pads

@@ -15,6 +15,7 @@ const PORT = Number(process.env.PORT) || 8787;
 const HOST = process.env.HOST || '127.0.0.1';
 const MAX_DURATION_SEC = 900; // 15 minutes
 const MAX_DIRECT_BYTES = 35 * 1024 * 1024; // 35 MB
+const MAX_THUMB_BYTES = 5 * 1024 * 1024; // 5 MB
 const CACHE_MAX_ITEMS = 5;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -32,7 +33,7 @@ const MIME_BY_EXT = {
   '.aac': 'audio/aac',
 };
 
-/** @type {Map<string, { filePath: string; title: string; duration: number; contentType: string; createdAt: number }>} */
+/** @type {Map<string, { filePath: string; title: string; duration: number; thumbnail: string; contentType: string; createdAt: number }>} */
 const audioCache = new Map();
 
 function setCorsHeaders(res) {
@@ -40,7 +41,10 @@ function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
-  res.setHeader('Access-Control-Expose-Headers', 'X-Track-Title, X-Track-Duration, Content-Type');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'X-Track-Title, X-Track-Duration, X-Track-Thumbnail, Content-Type',
+  );
 }
 
 function sendJson(res, status, payload) {
@@ -127,7 +131,12 @@ function runYtDlp(ytdlp, args, timeoutMs) {
       { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) {
-          reject(new Error((stderr || stdout || err.message || 'yt-dlp failed').trim()));
+          if (err.killed || err.signal === 'SIGTERM' || err.code === 'ETIMEDOUT') {
+            reject(new Error('ETIMEDOUT'));
+            return;
+          }
+          const errText = (stderr || err.message || 'yt-dlp failed').trim();
+          reject(new Error(errText));
           return;
         }
         resolve(stdout.trim());
@@ -188,19 +197,63 @@ function cleanupCache() {
 function streamCachedFile(res, entry) {
   const stat = fs.statSync(entry.filePath);
   setCorsHeaders(res);
-  res.writeHead(200, {
+  const headers = {
     'Content-Type': entry.contentType,
     'Content-Length': String(stat.size),
     'X-Track-Title': encodeURIComponent(entry.title),
     'X-Track-Duration': String(Math.round(entry.duration || 0)),
     'Cache-Control': 'no-store',
-  });
+  };
+  if (entry.thumbnail) {
+    headers['X-Track-Thumbnail'] = encodeURIComponent(entry.thumbnail);
+  }
+  res.writeHead(200, headers);
   const stream = fs.createReadStream(entry.filePath);
   stream.on('error', () => {
     if (!res.headersSent) sendJson(res, 500, { error: 'Ошибка чтения временного аудиофайла.' });
     else res.destroy();
   });
   stream.pipe(res);
+}
+
+async function handleThumbProxy(rawTarget, res) {
+  const check = validateTargetUrl(rawTarget);
+  if (!check.ok) {
+    sendJson(res, 400, { error: check.error });
+    return;
+  }
+
+  try {
+    const upstream = await fetch(check.parsed.toString(), { redirect: 'follow' });
+    if (!upstream.ok) {
+      sendJson(res, 502, { error: `Сервер обложки вернул HTTP ${upstream.status}.` });
+      return;
+    }
+    const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      sendJson(res, 400, { error: 'Ссылка не является изображением.' });
+      return;
+    }
+    const lenHeader = Number(upstream.headers.get('content-length') || '0');
+    if (lenHeader > MAX_THUMB_BYTES) {
+      sendJson(res, 413, { error: 'Обложка слишком большая (максимум 5 МБ).' });
+      return;
+    }
+    const arr = Buffer.from(await upstream.arrayBuffer());
+    if (arr.length > MAX_THUMB_BYTES) {
+      sendJson(res, 413, { error: 'Обложка слишком большая (максимум 5 МБ).' });
+      return;
+    }
+    setCorsHeaders(res);
+    res.writeHead(200, {
+      'Content-Type': contentType,
+      'Content-Length': String(arr.length),
+      'Cache-Control': 'public, max-age=600',
+    });
+    res.end(arr);
+  } catch {
+    sendJson(res, 502, { error: 'Не удалось загрузить обложку.' });
+  }
 }
 
 async function handleDirectProxy(reqUrl, res) {
@@ -273,15 +326,25 @@ async function handleAudioRequest(rawTarget, res) {
     return;
   }
 
-  // Format priority avoids needing ffmpeg (browsers decode m4a/aac & webm/opus natively)
-  const formatSelector = 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio';
+  // Format priority avoids needing ffmpeg (browsers decode m4a/aac, mp3 & webm/opus natively)
+  const formatSelector = 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=webm]/bestaudio';
 
   let metaOut;
   try {
     metaOut = await runYtDlp(
       ytdlp,
-      ['--no-playlist', '--no-warnings', '--print', '%(title)s\n%(duration)s', '-f', formatSelector, normalizedUrl],
-      25_000,
+      [
+        '--no-playlist',
+        '--playlist-items',
+        '1',
+        '--no-warnings',
+        '--print',
+        '%(title)s\n%(duration)s\n%(thumbnail)s',
+        '-f',
+        formatSelector,
+        normalizedUrl,
+      ],
+      40_000,
     );
   } catch (err) {
     sendJson(res, 502, { error: formatYtDlpError(err instanceof Error ? err.message : String(err)) });
@@ -291,6 +354,8 @@ async function handleAudioRequest(rawTarget, res) {
   const lines = metaOut.split(/\r?\n/);
   const title = (lines[0] || 'Audio Track').trim();
   const duration = Number(lines[1]);
+  const rawThumb = (lines[2] || '').trim();
+  const thumbnail = rawThumb && /^https?:\/\//i.test(rawThumb) && rawThumb !== 'NA' ? rawThumb : '';
   if (Number.isFinite(duration) && duration > MAX_DURATION_SEC) {
     sendJson(res, 400, {
       error: `Трек слишком длинный (${Math.round(duration / 60)} мин). Максимум — 15 минут.`,
@@ -305,8 +370,19 @@ async function handleAudioRequest(rawTarget, res) {
   try {
     await runYtDlp(
       ytdlp,
-      ['--no-playlist', '--no-warnings', '--no-progress', '-f', formatSelector, '-o', outTemplate, normalizedUrl],
-      65_000,
+      [
+        '--no-playlist',
+        '--playlist-items',
+        '1',
+        '--no-warnings',
+        '--no-progress',
+        '-f',
+        formatSelector,
+        '-o',
+        outTemplate,
+        normalizedUrl,
+      ],
+      90_000,
     );
   } catch (err) {
     sendJson(res, 502, { error: formatYtDlpError(err instanceof Error ? err.message : String(err)) });
@@ -328,6 +404,7 @@ async function handleAudioRequest(rawTarget, res) {
     filePath,
     title,
     duration: Number.isFinite(duration) ? duration : 0,
+    thumbnail,
     contentType,
     createdAt: Date.now(),
   };
@@ -369,7 +446,17 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  sendJson(res, 404, { error: 'Not found. Use GET /health or GET /api/audio?url=...' });
+  if (req.method === 'GET' && reqUrl.pathname === '/api/thumb') {
+    const target = reqUrl.searchParams.get('url') || '';
+    if (!target.trim()) {
+      sendJson(res, 400, { error: 'Не передан параметр url.' });
+      return;
+    }
+    void handleThumbProxy(target.trim(), res);
+    return;
+  }
+
+  sendJson(res, 404, { error: 'Not found. Use GET /health, GET /api/audio?url=... or GET /api/thumb?url=...' });
 });
 
 server.listen(PORT, HOST, () => {
