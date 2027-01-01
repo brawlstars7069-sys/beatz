@@ -270,7 +270,15 @@ class BeatZApp {
     this.judge = new HitJudge(chart);
     this.highway.reset();
     this.sonyBg.reset();
-    this.sonyBg.setTheme(this.loadedAudio?.info.coverTheme ?? null);
+    const coverTheme = this.loadedAudio?.info.coverTheme ?? null;
+    this.sonyBg.setTheme(coverTheme);
+    if (coverTheme) {
+      this.appEl.style.setProperty('--hud-accent-1', `rgb(${coverTheme.railAccent.join(',')})`);
+      this.appEl.style.setProperty('--hud-accent-2', `rgb(${coverTheme.dropAccent.join(',')})`);
+    } else {
+      this.appEl.style.removeProperty('--hud-accent-1');
+      this.appEl.style.removeProperty('--hud-accent-2');
+    }
     this.paused = false;
     this.endedHandled = false;
     this.lastTriggeredTransitionIdx = -1;
@@ -306,6 +314,8 @@ class BeatZApp {
   private returnToMenu(): void {
     this.audioEngine.stop();
     this.audioEngine.playUiClickSfx();
+    this.appEl.style.removeProperty('--hud-accent-1');
+    this.appEl.style.removeProperty('--hud-accent-2');
     this.paused = false;
     this.endedHandled = true;
     this.setScreen('menu');
@@ -389,7 +399,13 @@ class BeatZApp {
       this.highway.update(dt);
 
       const shake = this.highway.getShakeOffset(this.settings.reducedEffects);
+      const dropZoom = this.highway.getDropZoom(this.settings.reducedEffects);
       this.ctx.save();
+      if (dropZoom > 1.0005) {
+        this.ctx.translate(this.geom.centerX, this.geom.horizonY);
+        this.ctx.scale(dropZoom, dropZoom);
+        this.ctx.translate(-this.geom.centerX, -this.geom.horizonY);
+      }
       this.ctx.translate(shake.x, shake.y);
 
       this.sonyBg.render(
@@ -447,7 +463,7 @@ class BeatZApp {
     chart: Chart,
     judgedTime: number,
   ): DynamicVisualState | undefined {
-    if (chart.difficulty !== 'beatz' || !chart.sections || chart.sections.length === 0) {
+    if (!chart.sections || chart.sections.length === 0) {
       return undefined;
     }
 

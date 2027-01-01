@@ -880,15 +880,20 @@ describe('40-Band Mel-SuperFlux + Ellis DP Beat Tracker + Beat-Grid Engine', () 
     const bdCount = beatzA.events.filter((e) => e.time >= 22.0 && e.time < 27.0).length / 5.0;
     expect(dropCount).toBeGreaterThan(bdCount);
 
-    // Non-beatz modes leave dynamic sections undefined
-    for (const d of ['easy', 'normal', 'hard'] as Difficulty[]) {
+    // All 4 modes now populate dynamic sections & transitions, stay deterministic & valid
+    for (const d of ['easy', 'normal', 'hard', 'beatz'] as Difficulty[]) {
       const c = generateChartFromMono(out, SR, {
-        trackId: `dyn-non-${d}`,
-        title: `Non ${d}`,
+        trackId: `dyn-all-${d}`,
+        title: `All ${d}`,
         difficulty: d,
       });
-      expect(c.sections).toBeUndefined();
-      expect(c.transitions).toBeUndefined();
+      expect(c.sections && c.sections.length > 0).toBe(true);
+      expect(c.transitions && c.transitions.length > 0).toBe(true);
+      expect(c.transitions!.some((tr) => tr.kind === 'drop' && Math.abs(tr.time - 14.0) <= 0.5)).toBe(true);
+      expect(c.sections!.some((s) => s.kind === 'breakdown')).toBe(true);
+      if (d === 'easy') {
+        expect(c.events.some((e) => e.type === 'multi' || e.type === 'combo')).toBe(false);
+      }
       expect(validateChart(c).valid).toBe(true);
     }
   });

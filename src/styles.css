@@ -39,6 +39,8 @@ body {
 }
 
 #app {
+  --hud-accent-1: var(--cyan);
+  --hud-accent-2: var(--magenta);
   position: relative;
   width: 100%;
   height: 100%;
@@ -890,7 +892,7 @@ body {
 .hud-progress-fill {
   height: 100%;
   width: 0%;
-  background: linear-gradient(90deg, var(--cyan), var(--magenta), var(--yellow));
+  background: linear-gradient(90deg, var(--hud-accent-1), var(--hud-accent-2), var(--yellow));
 }
 
 .hud-bar {
@@ -909,13 +911,13 @@ body {
   flex-direction: column;
   gap: 3px;
   background: rgba(9, 4, 24, 0.62);
-  border: 2px solid rgba(0, 245, 255, 0.35);
+  border: 2px solid color-mix(in srgb, var(--hud-accent-1) 45%, transparent);
   padding: 6px 12px;
 }
 
 .hud-center {
   text-align: center;
-  border-color: rgba(255, 43, 214, 0.45);
+  border-color: color-mix(in srgb, var(--hud-accent-2) 55%, transparent);
 }
 
 .hud-right {

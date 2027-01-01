@@ -123,6 +123,8 @@ export function analyzeTrackStructure(
   // O(N) prefix sums
   const preShortE = buildPrefixSum(features.shortRms);
   const preKick = buildPrefixSum(features.subKick);
+  const preBass = buildPrefixSum(features.bass);
+  const preLead = buildPrefixSum(features.lead);
   const preRoll = buildPrefixSum(features.rollFlux);
   const preCent = buildPrefixSum(features.centroid);
   const preOnset = buildPrefixSum(strongOnset);
@@ -136,6 +138,10 @@ export function analyzeTrackStructure(
   const pastE = new Float32Array(n);
   const pastKick = new Float32Array(n);
   const futureKick = new Float32Array(n);
+  const pastBass = new Float32Array(n);
+  const futureBass = new Float32Array(n);
+  const pastLead = new Float32Array(n);
+  const futureLead = new Float32Array(n);
   const pastDensityRaw = new Float32Array(n);
   const futureDensityRaw = new Float32Array(n);
 
@@ -150,6 +156,10 @@ export function analyzeTrackStructure(
     causalFutureE[f] = rangeMean(preShortE, f + f002, f + f20, n);
     pastKick[f] = rangeMean(preKick, f - f20, f - f008, n);
     futureKick[f] = rangeMean(preKick, f, f + f20, n);
+    pastBass[f] = rangeMean(preBass, f - f20, f - f008, n);
+    futureBass[f] = rangeMean(preBass, f, f + f20, n);
+    pastLead[f] = rangeMean(preLead, f - f20, f - f008, n);
+    futureLead[f] = rangeMean(preLead, f, f + f20, n);
 
     const pLo = Math.max(0, f - f20);
     const pHi = Math.max(pLo, f - f008);
@@ -217,6 +227,9 @@ export function analyzeTrackStructure(
     const futureE = causalFutureE[f];
     const eJump = Math.max(0, futureE - pastE[f]);
     const kJump = Math.max(0, futureKick[f] - pastKick[f]);
+    const bJump = Math.max(0, futureBass[f] - pastBass[f]);
+    const lJump = Math.max(0, futureLead[f] - pastLead[f]);
+    const bandJump = kJump * 0.65 + bJump * 0.25 + lJump * 0.10;
     const pDens = pastDensityRaw[f] / trackMedianDensity;
     const fDens = futureDensityRaw[f] / trackMedianDensity;
     const dJump = Math.max(0, fDens - pDens);
@@ -244,17 +257,17 @@ export function analyzeTrackStructure(
 
     const dropScore =
       eJump * 1.45 +
-      kJump * 0.95 +
+      bandJump * 1.05 +
       dJump * 0.55 +
       (buildupSignal ? 0.24 : 0) +
       (cand.isDownbeat ? 0.10 : 0);
 
     const minFutureE = Math.max(0.36, trackMedianE * 0.82);
-    const strongJump = eJump >= 0.13 || kJump >= 0.16 || (dJump >= 0.35 && fDens >= 1.25);
+    const strongJump = eJump >= 0.14 || bandJump >= 0.16 || (dJump >= 0.38 && fDens >= 1.28);
 
-    if (dropScore >= 0.42 && futureE >= minFutureE && strongJump) {
+    if (dropScore >= 0.45 && futureE >= minFutureE && strongJump) {
       const kind: 'drop' | 'surge' =
-        dropScore >= 0.58 || (eJump >= 0.20 && futureE >= 0.58) || (kJump >= 0.22 && buildupSignal)
+        dropScore >= 0.60 || (eJump >= 0.21 && futureE >= 0.58) || (kJump >= 0.24 && buildupSignal)
           ? 'drop'
           : 'surge';
       rawCandidates.push({

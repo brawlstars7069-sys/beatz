@@ -164,25 +164,25 @@ export function extractCoverThemeFromPixels(
 
   const primary = hslToRgb(
     primHue,
-    clamp(primRawS, 0.46, 0.85),
-    clamp(primRawL, 0.46, 0.64),
+    clamp(primRawS, 0.58, 0.92),
+    clamp(primRawL, 0.48, 0.64),
   );
   const secondary = hslToRgb(
     secHue,
-    clamp(secRawS, 0.42, 0.82),
-    clamp(secRawL, 0.40, 0.58),
+    clamp(secRawS, 0.52, 0.88),
+    clamp(secRawL, 0.42, 0.58),
   );
 
-  // Strictly dark atmospheric sky & warm shadow so foreground tiles stay razor sharp
-  const warmShadow = hslToRgb(shadowHue, clamp(secRawS * 0.65, 0.32, 0.55), 0.11);
-  const bgTint = hslToRgb(primHue, clamp(primRawS * 0.55, 0.28, 0.48), 0.055);
+  // Noticeably tinted dark atmosphere so cover art transforms the mood while tiles stay crisp
+  const warmShadow = hslToRgb(shadowHue, clamp(secRawS * 0.78, 0.42, 0.68), 0.16);
+  const bgTint = hslToRgb(primHue, clamp(primRawS * 0.72, 0.38, 0.62), 0.085);
 
-  const eqLow = hslToRgb(primHue, clamp(primRawS, 0.48, 0.80), 0.24);
-  const eqMid = hslToRgb(primHue, clamp(primRawS, 0.55, 0.86), 0.52);
-  const eqHigh = hslToRgb((primHue * 0.75 + secHue * 0.25) % 360, clamp(primRawS, 0.58, 0.90), 0.72);
+  const eqLow = hslToRgb(primHue, clamp(primRawS, 0.58, 0.86), 0.28);
+  const eqMid = hslToRgb(primHue, clamp(primRawS, 0.64, 0.92), 0.54);
+  const eqHigh = hslToRgb((primHue * 0.75 + secHue * 0.25) % 360, clamp(primRawS, 0.65, 0.94), 0.74);
 
-  const railAccent = hslToRgb(primHue, clamp(primRawS, 0.62, 0.92), 0.62);
-  const dropAccent = hslToRgb(secHue, clamp(secRawS, 0.62, 0.94), 0.62);
+  const railAccent = hslToRgb(primHue, clamp(primRawS, 0.72, 0.95), 0.62);
+  const dropAccent = hslToRgb(secHue, clamp(secRawS, 0.75, 0.96), 0.62);
 
   return {
     primary,
@@ -331,6 +331,51 @@ export function extractEmbeddedCoverFromBuffer(buffer: ArrayBuffer): Blob | null
     }
   }
 
+  // --- 3. FLAC `METADATA_BLOCK_PICTURE` (block type 6) ---
+  if (
+    bytes[0] === 0x66 && // 'f'
+    bytes[1] === 0x4c && // 'L'
+    bytes[2] === 0x61 && // 'a'
+    bytes[3] === 0x43 // 'C'
+  ) {
+    let pos = 4;
+    while (pos + 4 <= scanLimit) {
+      const header = bytes[pos];
+      const isLast = (header & 0x80) !== 0;
+      const blockType = header & 0x7f;
+      const blockLen = (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3];
+      const bStart = pos + 4;
+      const bEnd = bStart + blockLen;
+      if (bEnd > bytes.length || blockLen <= 0) break;
+
+      if (blockType === 6 && blockLen >= 32) {
+        let cur = bStart + 4; // skip picture type
+        if (cur + 4 <= bEnd) {
+          const mimeLen = readUint32BE(bytes, cur);
+          cur += 4;
+          if (cur + mimeLen + 4 <= bEnd) {
+            const mime = readAscii(bytes, cur, mimeLen).toLowerCase() || 'image/jpeg';
+            cur += mimeLen;
+            const descLen = readUint32BE(bytes, cur);
+            cur += 4 + descLen;
+            cur += 16; // width, height, colorDepth, indexedColors
+            if (cur + 4 <= bEnd) {
+              const picLen = readUint32BE(bytes, cur);
+              cur += 4;
+              if (picLen >= 32 && cur + picLen <= bEnd) {
+                const safeMime = mime.startsWith('image/') ? mime : 'image/jpeg';
+                return new Blob([bytes.slice(cur, cur + picLen)], { type: safeMime });
+              }
+            }
+          }
+        }
+      }
+
+      pos = bEnd;
+      if (isLast) break;
+    }
+  }
+
   return null;
 }
 
@@ -393,24 +438,27 @@ export async function fetchCoverThemeFromUrl(
   if (!cleanThumb) return null;
 
   const cleanProxy = proxyBase.trim().replace(/\/+$/, '');
-  const fetchUrl = cleanProxy
-    ? `${cleanProxy}/api/thumb?url=${encodeURIComponent(cleanThumb)}`
-    : cleanThumb;
+  const candidates = cleanProxy
+    ? [`${cleanProxy}/api/thumb?url=${encodeURIComponent(cleanThumb)}`, cleanThumb]
+    : [cleanThumb];
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
-
-  try {
-    const res = await fetch(fetchUrl, { method: 'GET', signal: controller.signal });
-    if (!res.ok) return null;
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (ct && !ct.startsWith('image/')) return null;
-    const blob = await res.blob();
-    if (blob.size < 32) return null;
-    return await extractCoverThemeFromBlob(blob);
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+  for (const fetchUrl of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(fetchUrl, { method: 'GET', signal: controller.signal });
+      if (!res.ok) continue;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct && !ct.startsWith('image/')) continue;
+      const blob = await res.blob();
+      if (blob.size < 32) continue;
+      const theme = await extractCoverThemeFromBlob(blob);
+      if (theme) return theme;
+    } catch {
+      // Try next fallback candidate
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return null;
 }

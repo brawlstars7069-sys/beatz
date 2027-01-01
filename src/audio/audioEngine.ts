@@ -31,8 +31,10 @@ export class AudioEngine {
       this.sfxGain.gain.value = this.volume * 0.42;
 
       this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 512;
-      this.analyser.smoothingTimeConstant = 0.74;
+      this.analyser.fftSize = 1024;
+      this.analyser.minDecibels = -82;
+      this.analyser.maxDecibels = -12;
+      this.analyser.smoothingTimeConstant = 0.62;
       this.freqData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
 
       this.masterGain.connect(this.analyser);
@@ -173,9 +175,9 @@ export class AudioEngine {
       return sum / ((e - s) * 255);
     };
 
-    const bass = avg(0, 6);
-    const mid = avg(6, 40);
-    const high = avg(40, 140);
+    const bass = avg(1, 7);
+    const mid = avg(7, 56);
+    const high = avg(56, 220);
     const energy = Math.min(1, bass * 0.5 + mid * 0.32 + high * 0.18);
     return { bass, mid, high, energy, spectrum: this.freqData };
   }

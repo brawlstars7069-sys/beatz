@@ -129,7 +129,7 @@ export class HighwayRenderer {
     this.trauma = Math.max(0, this.trauma - dt * 2.4);
     this.shakeTime += dt * 34;
     this.missTint = Math.max(0, this.missTint - dt * 1.4);
-    this.dropPulse = Math.max(0, this.dropPulse - dt * 2.8);
+    this.dropPulse = Math.max(0, this.dropPulse - dt * 1.45);
 
     for (let l = 0; l < LANE_COUNT; l++) {
       this.laneFlash[l] = Math.max(0, this.laneFlash[l] - dt * 4.5);
@@ -159,6 +159,11 @@ export class HighwayRenderer {
       x: Math.sin(this.shakeTime * 1.7) * amp,
       y: Math.sin(this.shakeTime * 2.3) * amp * 0.65,
     };
+  }
+
+  public getDropZoom(reducedEffects: boolean): number {
+    if (reducedEffects || this.dropPulse <= 0.001) return 1;
+    return 1 + this.dropPulse * this.dropPulse * 0.028;
   }
 
   private drawQuad(
@@ -216,8 +221,12 @@ export class HighwayRenderer {
     ctx.lineTo(geom.centerX + botSpan.halfWidth, botSpan.y);
     ctx.lineTo(geom.centerX - botSpan.halfWidth, botSpan.y);
     ctx.closePath();
-    ctx.fillStyle =
-      dynActive && secKind === 'breakdown'
+    ctx.fillStyle = theme
+      ? rgbStr(
+          theme.bgTint,
+          dynActive && secKind === 'breakdown' ? 0.90 : dynActive && secKind === 'drop' ? 0.80 : 0.84,
+        )
+      : dynActive && secKind === 'breakdown'
         ? 'rgba(5, 6, 16, 0.90)'
         : dynActive && secKind === 'drop'
           ? 'rgba(12, 4, 24, 0.84)'
@@ -248,8 +257,12 @@ export class HighwayRenderer {
           : 0.2 + beatEnergy * 0.24;
     ctx.strokeStyle =
       dynActive && secKind === 'drop'
-        ? `rgba(255, 105, 225, ${barAlphaBase.toFixed(3)})`
-        : `rgba(148, 128, 255, ${barAlphaBase.toFixed(3)})`;
+        ? theme
+          ? rgbStr(theme.dropAccent, barAlphaBase)
+          : `rgba(255, 105, 225, ${barAlphaBase.toFixed(3)})`
+        : theme
+          ? rgbStr(theme.railAccent, barAlphaBase)
+          : `rgba(148, 128, 255, ${barAlphaBase.toFixed(3)})`;
     const beats = chart.beats;
     const isHalfTime = dynActive && dyn!.tempoFeel === 0.5;
     const isDoubleTime = dynActive && (dyn!.tempoFeel === 2 || secKind === 'drop');
@@ -332,9 +345,9 @@ export class HighwayRenderer {
       }
     }
 
-    // Translucent inner side-edge energy bleed along dark road glass during BeatZ OVERDRIVE
+    // Translucent inner side-edge energy bleed along dark road glass during OVERDRIVE
     if (dynActive && secKind === 'drop') {
-      const bleedAlpha = (0.14 + beatEnergy * 0.14 + this.dropPulse * 0.22) * (reducedEffects ? 0.45 : 1);
+      const bleedAlpha = (0.26 + beatEnergy * 0.16 + this.dropPulse * 0.28) * (reducedEffects ? 0.45 : 1);
       const qLeft = getLaneQuad(geom, 0, botFactor, 0, 0);
       const leftGrad = ctx.createLinearGradient(qLeft.bl.x, 0, qLeft.br.x, 0);
       leftGrad.addColorStop(0, rgbStr(dropRailRgb, bleedAlpha));

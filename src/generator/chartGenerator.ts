@@ -590,11 +590,9 @@ export function generateChartFromMono(
   );
 
   onProgress?.({ percent: 66, stage: 'Анализ дропов, разгонов и ям...' });
-  const structure: TrackStructureAnalysis | null =
-    difficulty === 'beatz' ? analyzeTrackStructure(features, beatTrack, duration) : null;
+  const structure: TrackStructureAnalysis = analyzeTrackStructure(features, beatTrack, duration);
 
   const findTransitionImpact = (time: number): 'drop' | 'surge' | null => {
-    if (!structure) return null;
     for (const tr of structure.transitions) {
       if ((tr.kind === 'drop' || tr.kind === 'surge') && Math.abs(time - tr.time) <= 0.09) {
         return tr.kind;
@@ -702,19 +700,27 @@ export function generateChartFromMono(
     }
     if (tooClose) continue;
 
-    // BPM-independent 2s sliding-window NPS cap (scales smoothly with causal section energy in BeatZ)
-    const effE = structure
-      ? sec?.kind === 'breakdown'
+    // BPM-independent 2s sliding-window NPS cap (scales smoothly with causal section energy on all 4 modes)
+    const effE =
+      sec?.kind === 'breakdown'
         ? structure.causalFutureE[p.frame]
-        : Math.max(p.macroE, structure.causalFutureE[p.frame])
-      : p.macroE;
+        : Math.max(p.macroE, structure.causalFutureE[p.frame]);
     const energyFactor = Math.min(1, Math.max(0, (effE - 0.15) / 0.70));
     let targetNps = profile.npsMin + energyFactor * (profile.npsMax - profile.npsMin);
-    if (structure && sec) {
-      if (sec.kind === 'breakdown') targetNps = Math.max(2.4, targetNps * 0.72);
-      else if (sec.kind === 'buildup') targetNps = Math.min(9.2, targetNps * 1.08);
-      else if (sec.kind === 'surge') targetNps = Math.min(9.2, targetNps * 1.08);
-      else if (sec.kind === 'drop') targetNps = Math.min(9.2, targetNps * 1.14);
+    if (sec) {
+      const bdScale =
+        difficulty === 'easy' ? 0.78 : difficulty === 'normal' ? 0.75 : difficulty === 'hard' ? 0.74 : 0.72;
+      const bdMin =
+        difficulty === 'easy' ? 1.1 : difficulty === 'normal' ? 1.6 : difficulty === 'hard' ? 2.2 : 2.4;
+      const buildScale = difficulty === 'easy' ? 1.04 : difficulty === 'normal' ? 1.06 : 1.08;
+      const dropScale =
+        difficulty === 'easy' ? 1.08 : difficulty === 'normal' ? 1.10 : difficulty === 'hard' ? 1.12 : 1.14;
+      const npsCap =
+        difficulty === 'easy' ? 2.75 : difficulty === 'normal' ? 4.4 : difficulty === 'hard' ? 6.4 : 9.2;
+
+      if (sec.kind === 'breakdown') targetNps = Math.max(bdMin, targetNps * bdScale);
+      else if (sec.kind === 'buildup' || sec.kind === 'surge') targetNps = Math.min(npsCap, targetNps * buildScale);
+      else if (sec.kind === 'drop') targetNps = Math.min(npsCap, targetNps * dropScale);
     }
     const maxIn2s = Math.round(targetNps * 2.0);
     if (countIn2s >= maxIn2s) continue;

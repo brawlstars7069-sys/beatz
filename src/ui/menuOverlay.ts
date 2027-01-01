@@ -178,7 +178,9 @@ export class MenuOverlay {
         this.statusEl.appendChild(swatches);
       }
       const label = document.createElement('span');
-      label.textContent = `[${badge}] ${info.title} • ${mins}:${secs}`;
+      label.textContent = info.coverTheme
+        ? `🎨 [${badge}] ${info.title} • ${mins}:${secs}`
+        : `[${badge}] ${info.title} • ${mins}:${secs}`;
       this.statusEl.appendChild(label);
       this.statusEl.classList.add('is-ready');
     } else {

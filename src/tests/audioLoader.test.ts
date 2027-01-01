@@ -141,17 +141,17 @@ describe('coverPalette extraction & color-grading', () => {
     // 1. Vibrant red/orange cover
     const warm = extractCoverThemeFromPixels(makeSolidPixels(235, 78, 30), 8, 8);
     expect(warm.primary[0]).toBeGreaterThan(warm.primary[2]); // R > B
-    expect(relLuminance(warm.bgTint)).toBeLessThanOrEqual(0.12);
+    expect(relLuminance(warm.bgTint)).toBeLessThanOrEqual(0.14);
 
     // 2. Emerald / cyan cover
     const cool = extractCoverThemeFromPixels(makeSolidPixels(24, 210, 170), 8, 8);
     expect(cool.primary[1]).toBeGreaterThan(cool.primary[0]); // G > R
-    expect(relLuminance(cool.bgTint)).toBeLessThanOrEqual(0.12);
+    expect(relLuminance(cool.bgTint)).toBeLessThanOrEqual(0.14);
 
     // 3. Pure monochrome grayscale cover -> safe silver-teal fallback
     const mono = extractCoverThemeFromPixels(makeSolidPixels(140, 140, 140), 8, 8);
     expect(mono.primary).toEqual([76, 168, 192]);
-    expect(relLuminance(mono.bgTint)).toBeLessThanOrEqual(0.12);
+    expect(relLuminance(mono.bgTint)).toBeLessThanOrEqual(0.14);
   });
 
   it('extracts embedded JPEG cover from synthetic ID3v2.3 APIC frame', async () => {
