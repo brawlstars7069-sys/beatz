@@ -1,5 +1,9 @@
 import { DIFFICULTY_LABELS } from '../config/constants';
-import type { AnalysisProgress, Difficulty } from '../types/game';
+import type { AnalysisProgress, ChartMode, Difficulty } from '../types/game';
+
+export interface LoadingCallbacks {
+  onCancel?: () => void;
+}
 
 export class LoadingOverlay {
   public readonly el: HTMLElement;
@@ -8,8 +12,9 @@ export class LoadingOverlay {
   private stageEl: HTMLElement;
   private barFill: HTMLElement;
   private pctEl: HTMLElement;
+  private cancelBtn: HTMLButtonElement;
 
-  constructor() {
+  constructor(callbacks?: LoadingCallbacks) {
     this.el = document.createElement('div');
     this.el.className = 'screen loading-screen hidden';
     this.el.innerHTML = `
@@ -24,6 +29,9 @@ export class LoadingOverlay {
           <span class="loading-stage">Подготовка...</span>
           <span class="loading-pct">0%</span>
         </div>
+        <div class="loading-actions">
+          <button type="button" class="pixel-btn chip-btn loading-cancel-btn hidden">Отмена</button>
+        </div>
       </div>
     `;
     this.titleEl = this.el.querySelector('.loading-title')!;
@@ -31,11 +39,23 @@ export class LoadingOverlay {
     this.stageEl = this.el.querySelector('.loading-stage')!;
     this.barFill = this.el.querySelector('.progress-fill')!;
     this.pctEl = this.el.querySelector('.loading-pct')!;
+    this.cancelBtn = this.el.querySelector('.loading-cancel-btn')!;
+
+    this.cancelBtn.addEventListener('click', () => {
+      callbacks?.onCancel?.();
+    });
   }
 
-  public start(trackTitle: string, difficulty: Difficulty): void {
+  public start(
+    trackTitle: string,
+    difficulty: Difficulty,
+    chartMode: ChartMode = 'full',
+    cancellable = false,
+  ): void {
     this.titleEl.textContent = trackTitle;
-    this.diffEl.textContent = `Сложность: ${DIFFICULTY_LABELS[difficulty]}`;
+    const modeLabel = chartMode === 'vocal' ? ' • 🎤 Только вокал (AI)' : '';
+    this.diffEl.textContent = `Сложность: ${DIFFICULTY_LABELS[difficulty]}${modeLabel}`;
+    this.cancelBtn.classList.toggle('hidden', !cancellable);
     this.update({ percent: 0, stage: 'Подготовка аудио...' });
   }
 

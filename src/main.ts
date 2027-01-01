@@ -2,12 +2,14 @@ import './styles.css';
 import { AudioEngine } from './audio/audioEngine';
 import { AudioLoadError, loadAudioFromFile, loadAudioFromUrl, type LoadedAudio } from './audio/audioLoader';
 import { generateDemoTrack } from './audio/demoTrack';
+import { isVocalModelCached, separateVocalsInBrowser } from './audio/vocalSeparator';
 import { DIFFICULTY_ORDER, LANE_COLORS } from './config/constants';
 import { HitJudge } from './gameplay/hitJudge';
 import { InputManager } from './gameplay/inputManager';
 import { computeRoadGeometry, getRoadSpanAt, type RoadGeometry } from './gameplay/perspective';
 import { generateChartAsync } from './generator/chartWorkerClient';
 import { getSectionAtTime } from './generator/sectionAnalyzer';
+import { NoVocalsError } from './generator/vocalChartGenerator';
 import { HighwayRenderer } from './render/highwayRenderer';
 import { MenuBackground } from './render/menuBackground';
 import { SonyReactiveBackground } from './render/sonyBackground';
@@ -34,6 +36,7 @@ class BeatZApp {
   private paused = false;
   private endedHandled = false;
   private lastTriggeredTransitionIdx = -1;
+  private analysisAbort: AbortController | null = null;
 
   private audioEngine = new AudioEngine();
   private menuBg: MenuBackground;
@@ -83,14 +86,19 @@ class BeatZApp {
       onFileSelected: (file) => void this.handleLoadFile(file),
       onDemoSelect: () => void this.handleLoadDemo(),
       onCycleDifficulty: () => this.cycleDifficulty(),
+      onToggleChartMode: () => this.toggleChartMode(),
       onOpenSettings: () => this.openSettings(),
       onPlay: () => void this.startGame(),
       onHamburgerClick: () => this.audioEngine.playUiClickSfx(),
     });
     this.menuOverlay.setDifficulty(this.difficulty);
+    this.menuOverlay.setChartMode(this.settings.chartMode, false);
     this.menuOverlay.setAudioReady(null);
+    void this.refreshVocalModelCacheHint();
 
-    this.loadingOverlay = new LoadingOverlay();
+    this.loadingOverlay = new LoadingOverlay({
+      onCancel: () => this.cancelAnalysis(),
+    });
     this.settingsModal = new SettingsModal(this.settings, {
       onChange: (next) => this.applySettings(next),
       onClose: () => this.closeSettings(),
@@ -165,6 +173,34 @@ class BeatZApp {
     const idx = DIFFICULTY_ORDER.indexOf(this.difficulty);
     this.difficulty = DIFFICULTY_ORDER[(idx + 1) % DIFFICULTY_ORDER.length];
     this.menuOverlay.setDifficulty(this.difficulty);
+  }
+
+  private toggleChartMode(): void {
+    this.audioEngine.playUiClickSfx();
+    const nextMode = this.settings.chartMode === 'vocal' ? 'full' : 'vocal';
+    this.settings = { ...this.settings, chartMode: nextMode };
+    saveSettings(this.settings);
+    this.menuOverlay.setChartMode(nextMode, false);
+    if (nextMode === 'vocal') {
+      void this.refreshVocalModelCacheHint();
+    }
+  }
+
+  private async refreshVocalModelCacheHint(): Promise<void> {
+    if (this.settings.chartMode !== 'vocal') return;
+    const cached = await isVocalModelCached();
+    if (this.settings.chartMode === 'vocal') {
+      this.menuOverlay.setChartMode('vocal', cached);
+    }
+  }
+
+  private cancelAnalysis(): void {
+    if (this.analysisAbort) {
+      this.analysisAbort.abort();
+      this.analysisAbort = null;
+    }
+    this.audioEngine.playUiClickSfx();
+    this.setScreen('menu');
   }
 
   private async handleLoadUrl(url: string): Promise<void> {
@@ -242,26 +278,84 @@ class BeatZApp {
     this.audioEngine.playUiClickSfx();
     this.audioEngine.ensureContext();
 
+    const mode = this.settings.chartMode;
+    this.analysisAbort?.abort();
+    const abortCtrl = new AbortController();
+    this.analysisAbort = abortCtrl;
+
     this.setScreen('loading');
-    this.loadingOverlay.start(this.loadedAudio.info.title, this.difficulty);
+    this.loadingOverlay.start(
+      this.loadedAudio.info.title,
+      this.difficulty,
+      mode,
+      mode === 'vocal',
+    );
 
     try {
-      const chart = await generateChartAsync(
-        this.loadedAudio.buffer,
-        this.loadedAudio.info,
-        this.difficulty,
-        (progress) => {
-          this.loadingOverlay.update(progress);
-        },
-      );
+      let chart: Chart;
+      if (mode === 'vocal') {
+        const stem = await separateVocalsInBrowser(
+          this.loadedAudio.buffer,
+          this.loadedAudio.info.trackId,
+          (progress) => {
+            if (!abortCtrl.signal.aborted) {
+              this.loadingOverlay.update(progress);
+            }
+          },
+          abortCtrl.signal,
+        );
+        if (abortCtrl.signal.aborted) return;
+
+        void this.refreshVocalModelCacheHint();
+        chart = await generateChartAsync(
+          this.loadedAudio.buffer,
+          this.loadedAudio.info,
+          this.difficulty,
+          (progress) => {
+            if (!abortCtrl.signal.aborted) {
+              this.loadingOverlay.update(progress);
+            }
+          },
+          {
+            mode: 'vocal',
+            vocalMono: stem.vocalMono,
+            vocalSampleRate: stem.sampleRate,
+            vocalBackend: stem.backend,
+          },
+        );
+      } else {
+        chart = await generateChartAsync(
+          this.loadedAudio.buffer,
+          this.loadedAudio.info,
+          this.difficulty,
+          (progress) => {
+            if (!abortCtrl.signal.aborted) {
+              this.loadingOverlay.update(progress);
+            }
+          },
+        );
+      }
+
+      if (abortCtrl.signal.aborted) return;
+      this.analysisAbort = null;
 
       // Brief smooth beat so player can see 100% completion state
       await new Promise((r) => window.setTimeout(r, 180));
+      if (this.screen !== 'loading') return;
       this.activeChart = chart;
       this.beginPlayback(chart, this.loadedAudio.buffer);
     } catch (err) {
+      if (abortCtrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
+      this.analysisAbort = null;
       this.setScreen('menu');
-      const msg = err instanceof Error ? err.message : 'Не удалось проанализировать трек.';
+      const msg =
+        err instanceof NoVocalsError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Не удалось проанализировать трек.';
       this.menuOverlay.showError(msg);
     }
   }

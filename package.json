@@ -5,7 +5,9 @@
   "type": "module",
   "description": "BeatZ — 8-bit pixel perspective rhythm web game with Multi-Band Musical Chart Engine",
   "scripts": {
+    "predev": "node server/copyOrtWasm.mjs",
     "dev": "vite",
+    "prebuild": "node server/copyOrtWasm.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4173",
     "test": "vitest run",
@@ -18,5 +20,8 @@
     "typescript": "^5.7.2",
     "vite": "^6.0.7",
     "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "onnxruntime-web": "^1.31.1"
   }
 }

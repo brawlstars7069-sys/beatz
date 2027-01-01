@@ -1,5 +1,9 @@
 export type Difficulty = 'easy' | 'normal' | 'hard' | 'beatz';
 
+export type ChartMode = 'full' | 'vocal';
+
+export type VocalSeparationBackend = 'webgpu' | 'wasm' | 'dsp-fallback';
+
 export type TileType = 'single' | 'hold' | 'multi' | 'combo';
 
 export interface ChartEvent {
@@ -61,6 +65,9 @@ export interface Chart {
   /** Dynamic musical structure & transitions (populated strictly for `beatz` preview mode). */
   sections?: TrackSection[];
   transitions?: TrackTransition[];
+  /** Chart generation mode ('full' song or 'vocal' AI-isolated vocals). */
+  chartMode?: ChartMode;
+  vocalBackend?: VocalSeparationBackend;
 }
 
 export type LaneIconId =
@@ -93,6 +100,7 @@ export type LaneIconId =
 export interface Settings {
   keybinds: [string, string, string, string];
   laneIcons: [LaneIconId, LaneIconId, LaneIconId, LaneIconId];
+  chartMode: ChartMode;
   volume: number; // 0..1
   audioOffsetMs: number; // -200..+200
   reducedEffects: boolean;
@@ -135,6 +143,8 @@ export interface GameStats {
   achievedWeight: number;
   accuracy: number; // 0..100
   difficulty: Difficulty;
+  chartMode?: ChartMode;
+  vocalBackend?: VocalSeparationBackend;
   bpm: number;
   trackTitle: string;
 }

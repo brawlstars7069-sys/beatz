@@ -77,6 +77,8 @@ export class HitJudge {
       achievedWeight: 0,
       accuracy: 100,
       difficulty: chart.difficulty,
+      chartMode: chart.chartMode,
+      vocalBackend: chart.vocalBackend,
       bpm: chart.bpm,
       trackTitle: chart.title,
     };

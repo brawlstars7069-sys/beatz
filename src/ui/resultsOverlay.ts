@@ -80,7 +80,13 @@ export class ResultsOverlay {
     this.gradeEl.style.textShadow = `0 0 22px ${grade.color}`;
 
     this.trackEl.textContent = stats.trackTitle;
-    this.diffEl.textContent = `${DIFFICULTY_LABELS[stats.difficulty]} • ${stats.bpm} BPM`;
+    const vocalBadge =
+      stats.chartMode === 'vocal'
+        ? stats.vocalBackend === 'dsp-fallback'
+          ? ' • 🎤 ВОКАЛ (DSP)'
+          : ' • 🎤 ВОКАЛ AI'
+        : '';
+    this.diffEl.textContent = `${DIFFICULTY_LABELS[stats.difficulty]}${vocalBadge} • ${stats.bpm} BPM`;
     this.diffEl.style.color = DIFFICULTY_COLORS[stats.difficulty];
 
     this.scoreEl.textContent = stats.score.toLocaleString('ru-RU');

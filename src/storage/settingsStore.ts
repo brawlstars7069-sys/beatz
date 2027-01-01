@@ -29,6 +29,7 @@ export function getDefaultSettings(): Settings {
   return {
     keybinds: [...DEFAULT_KEYBINDS] as [string, string, string, string],
     laneIcons: [...DEFAULT_LANE_ICONS] as [LaneIconId, LaneIconId, LaneIconId, LaneIconId],
+    chartMode: 'full',
     volume: 0.75,
     audioOffsetMs: 0,
     reducedEffects: false,
@@ -65,6 +66,8 @@ export function loadSettings(): Settings {
           ) as [LaneIconId, LaneIconId, LaneIconId, LaneIconId])
         : [...defaults.laneIcons];
 
+    const chartMode = parsed.chartMode === 'vocal' ? 'vocal' : 'full';
+
     const volume =
       typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
         ? Math.min(1, Math.max(0, parsed.volume))
@@ -88,6 +91,7 @@ export function loadSettings(): Settings {
     return {
       keybinds: finalKeybinds,
       laneIcons,
+      chartMode,
       volume,
       audioOffsetMs,
       reducedEffects,

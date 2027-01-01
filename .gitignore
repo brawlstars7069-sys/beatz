@@ -6,3 +6,4 @@ dist
 .env.*
 server/bin/
 server/tmp/
+public/ort/

@@ -1,11 +1,12 @@
 import { DIFFICULTY_COLORS, DIFFICULTY_LABELS } from '../config/constants';
-import type { AudioSourceInfo, Difficulty } from '../types/game';
+import type { AudioSourceInfo, ChartMode, Difficulty } from '../types/game';
 
 export interface MenuCallbacks {
   onUrlSubmit: (url: string) => void;
   onFileSelected: (file: File) => void;
   onDemoSelect: () => void;
   onCycleDifficulty: () => void;
+  onToggleChartMode: () => void;
   onOpenSettings: () => void;
   onPlay: () => void;
   onHamburgerClick: () => void;
@@ -16,6 +17,8 @@ export class MenuOverlay {
   private urlInput: HTMLInputElement;
   private loadUrlBtn: HTMLButtonElement;
   private diffBtn: HTMLButtonElement;
+  private modeBtn: HTMLButtonElement;
+  private modeHintEl: HTMLElement;
   private playBtn: HTMLButtonElement;
   private demoBtn: HTMLButtonElement;
   private fileInput: HTMLInputElement;
@@ -66,6 +69,18 @@ export class MenuOverlay {
 
         <div class="soon-toast hidden" role="status" aria-live="polite">Скоро</div>
 
+        <div class="mode-bar">
+          <button
+            type="button"
+            class="pixel-btn chip-btn mode-toggle-btn"
+            aria-pressed="false"
+            title="Переключить режим генерации: вся песня или только голос музыканта (ИИ в браузере)"
+          >
+            🎵 Вся песня
+          </button>
+          <span class="vocal-mode-hint hidden"></span>
+        </div>
+
         <div class="source-helper-row">
           <button type="button" class="pixel-btn chip-btn demo-btn">♪ Демо-трек</button>
           <label class="pixel-btn chip-btn file-label">
@@ -96,6 +111,8 @@ export class MenuOverlay {
     this.urlInput = this.el.querySelector('.url-input')!;
     this.loadUrlBtn = this.el.querySelector('.url-go-btn')!;
     this.diffBtn = this.el.querySelector('.diff-btn')!;
+    this.modeBtn = this.el.querySelector('.mode-toggle-btn')!;
+    this.modeHintEl = this.el.querySelector('.vocal-mode-hint')!;
     this.playBtn = this.el.querySelector('.play-btn')!;
     this.demoBtn = this.el.querySelector('.demo-btn')!;
     this.fileInput = this.el.querySelector('.file-input')!;
@@ -120,6 +137,7 @@ export class MenuOverlay {
     });
 
     this.diffBtn.addEventListener('click', () => callbacks.onCycleDifficulty());
+    this.modeBtn.addEventListener('click', () => callbacks.onToggleChartMode());
     settingsBtn.addEventListener('click', () => callbacks.onOpenSettings());
     this.playBtn.addEventListener('click', () => {
       if (!this.playBtn.disabled) callbacks.onPlay();
@@ -147,6 +165,23 @@ export class MenuOverlay {
     this.diffBtn.textContent = DIFFICULTY_LABELS[difficulty];
     this.diffBtn.dataset.diff = difficulty;
     this.diffBtn.style.setProperty('--diff-accent', DIFFICULTY_COLORS[difficulty]);
+  }
+
+  public setChartMode(mode: ChartMode, modelCached = false): void {
+    const isVocal = mode === 'vocal';
+    this.modeBtn.classList.toggle('is-vocal', isVocal);
+    this.modeBtn.setAttribute('aria-pressed', String(isVocal));
+    this.modeBtn.textContent = isVocal ? '🎤 Только вокал (AI)' : '🎵 Вся песня';
+
+    if (isVocal) {
+      this.modeHintEl.textContent = modelCached
+        ? '✓ ИИ-модель вокала в кэше'
+        : 'ИИ UVR-MDX-Net • ~64 МБ (скачается 1 раз)';
+      this.modeHintEl.classList.toggle('is-cached', modelCached);
+      this.modeHintEl.classList.remove('hidden');
+    } else {
+      this.modeHintEl.classList.add('hidden');
+    }
   }
 
   public setAudioReady(info: AudioSourceInfo | null): void {
