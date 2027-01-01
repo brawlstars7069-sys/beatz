@@ -15,7 +15,15 @@ import {
   type RoadGeometry,
 } from '../gameplay/perspective';
 import { formatKeyLabel } from '../storage/settingsStore';
-import type { Chart, DynamicVisualState, JudgeFeedback, RgbColor, TrackColorTheme } from '../types/game';
+import type {
+  Chart,
+  DynamicVisualState,
+  JudgeFeedback,
+  LaneIconId,
+  RgbColor,
+  TrackColorTheme,
+} from '../types/game';
+import { drawPixelIcon } from './pixelIcons';
 
 function rgbStr(c: RgbColor, a = 1): string {
   return a >= 0.999 ? `rgb(${c[0]}, ${c[1]}, ${c[2]})` : `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${Math.max(0, Math.min(1, a)).toFixed(3)})`;
@@ -200,6 +208,7 @@ export class HighwayRenderer {
     dyn?: DynamicVisualState,
     theme?: TrackColorTheme | null,
     reducedEffects = false,
+    laneIcons: [LaneIconId, LaneIconId, LaneIconId, LaneIconId] = ['key', 'key', 'key', 'key'],
   ): void {
     const approachSec = APPROACH_TIME_SEC[chart.difficulty];
     const dynActive = Boolean(dyn?.active);
@@ -486,8 +495,12 @@ export class HighwayRenderer {
       this.drawTile(ctx, geom, re, audioTime, approachSec);
     }
 
-    // 6. Keycap labels & mobile touch zone dividers near bottom of road
-    const labelY = Math.min(geom.height - 26, geom.hitLineY + (geom.isPortrait ? 58 : 48));
+    // 6. Keycap labels / custom pixel-art emojis near bottom of road
+    const hasAnyIcon = laneIcons.some((id) => id !== 'key');
+    const labelY = Math.min(
+      geom.height - (hasAnyIcon ? 36 : 26),
+      geom.hitLineY + (geom.isPortrait ? 60 : 54),
+    );
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const fontSize = geom.isPortrait ? 18 : 16;
@@ -496,15 +509,43 @@ export class HighwayRenderer {
     for (let l = 0; l < LANE_COUNT; l++) {
       const lx = hitLeft + (l + 0.5) * padW;
       const active = heldLanes[l];
-      const boxS = geom.isPortrait ? 44 : 40;
-      ctx.fillStyle = active ? LANE_COLORS[l] : 'rgba(10, 6, 26, 0.85)';
-      ctx.fillRect(lx - boxS * 0.5, labelY - boxS * 0.5, boxS, boxS);
-      ctx.strokeStyle = LANE_COLORS[l];
-      ctx.lineWidth = active ? 3 : 2;
-      ctx.strokeRect(lx - boxS * 0.5, labelY - boxS * 0.5, boxS, boxS);
+      const flash = this.laneFlash[l];
+      const iconId = laneIcons[l] ?? 'key';
 
-      ctx.fillStyle = active ? '#090418' : '#ffffff';
-      ctx.fillText(formatKeyLabel(keybinds[l]), lx, labelY + 1);
+      if (iconId !== 'key') {
+        const boxS = Math.min(64, Math.max(46, Math.floor(padW * 0.76)));
+        const spriteSize = boxS >= 56 ? 48 : 32;
+        const popY = active || flash > 0.25 ? -3 : 0;
+        const bx = Math.round(lx - boxS * 0.5);
+        const by = Math.round(labelY + popY - boxS * 0.5);
+
+        ctx.fillStyle = active
+          ? LANE_COLORS[l]
+          : flash > 0.2
+            ? LANE_COLORS[l] + '55'
+            : 'rgba(10, 6, 26, 0.88)';
+        ctx.fillRect(bx, by, boxS, boxS);
+
+        // Subtle pixel bevel shadow + crisp lane outline
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+        ctx.fillRect(bx + 2, by + boxS - 4, boxS - 4, 2);
+
+        ctx.strokeStyle = active ? '#ffffff' : LANE_COLORS[l];
+        ctx.lineWidth = active ? 3 : 2;
+        ctx.strokeRect(bx, by, boxS, boxS);
+
+        drawPixelIcon(ctx, iconId, lx, labelY + popY, spriteSize);
+      } else {
+        const boxS = geom.isPortrait ? 44 : 40;
+        ctx.fillStyle = active ? LANE_COLORS[l] : 'rgba(10, 6, 26, 0.85)';
+        ctx.fillRect(lx - boxS * 0.5, labelY - boxS * 0.5, boxS, boxS);
+        ctx.strokeStyle = LANE_COLORS[l];
+        ctx.lineWidth = active ? 3 : 2;
+        ctx.strokeRect(lx - boxS * 0.5, labelY - boxS * 0.5, boxS, boxS);
+
+        ctx.fillStyle = active ? '#090418' : '#ffffff';
+        ctx.fillText(formatKeyLabel(keybinds[l]), lx, labelY + 1);
+      }
     }
 
     // 7. Non-intrusive BeatZ dynamic anticipation & status cues above road horizon

@@ -1,7 +1,18 @@
 import { checkProxyHealth } from '../audio/audioLoader';
 import { LANE_COLORS, LANE_COUNT } from '../config/constants';
-import { formatKeyLabel, getDefaultSettings, LOCAL_PROXY_URL } from '../storage/settingsStore';
-import type { Settings } from '../types/game';
+import {
+  getPixelIconDataUrl,
+  getPixelIconMeta,
+  LANE_ICON_PRESETS,
+  PIXEL_ICON_CATEGORIES,
+  PIXEL_ICON_LIST,
+} from '../render/pixelIcons';
+import {
+  formatKeyLabel,
+  getDefaultSettings,
+  LOCAL_PROXY_URL,
+} from '../storage/settingsStore';
+import type { LaneIconId, Settings } from '../types/game';
 
 export interface SettingsCallbacks {
   onChange: (settings: Settings) => void;
@@ -13,7 +24,13 @@ export class SettingsModal {
   private settings: Settings;
   private callbacks: SettingsCallbacks;
   private keyBtns: HTMLButtonElement[] = [];
+  private iconBtns: HTMLButtonElement[] = [];
+  private presetBtns: HTMLButtonElement[] = [];
+  private pickerDrawer: HTMLElement;
+  private pickerTitle: HTMLElement;
+  private choiceBtns: HTMLButtonElement[] = [];
   private capturingLane: number | null = null;
+  private editingIconLane: number | null = null;
   private volumeSlider: HTMLInputElement;
   private volumeVal: HTMLElement;
   private offsetSlider: HTMLInputElement;
@@ -27,6 +44,7 @@ export class SettingsModal {
     this.settings = {
       ...initial,
       keybinds: [...initial.keybinds] as [string, string, string, string],
+      laneIcons: [...initial.laneIcons] as [LaneIconId, LaneIconId, LaneIconId, LaneIconId],
     };
     this.callbacks = callbacks;
 
@@ -36,25 +54,77 @@ export class SettingsModal {
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-label', 'Настройки');
 
+    const pickerSectionsHtml = PIXEL_ICON_CATEGORIES.map((cat) => {
+      const items = PIXEL_ICON_LIST.filter((item) => item.category === cat.id);
+      if (items.length === 0) return '';
+      const cardsHtml = items
+        .map((meta) => {
+          const url = getPixelIconDataUrl(meta.id);
+          const mediaHtml = url
+            ? `<img class="icon-choice-img" src="${url}" alt="${meta.label}" width="32" height="32" />`
+            : `<span class="icon-choice-letter">Aa</span>`;
+          return `
+            <button type="button" class="pixel-btn icon-choice-btn" data-icon="${meta.id}" title="${meta.label}">
+              ${mediaHtml}
+              <span class="icon-choice-label">${meta.shortLabel}</span>
+            </button>
+          `;
+        })
+        .join('');
+      return `
+        <div class="icon-picker-category">
+          <div class="icon-picker-cat-title">${cat.label}</div>
+          <div class="icon-picker-grid">${cardsHtml}</div>
+        </div>
+      `;
+    }).join('');
+
     this.el.innerHTML = `
       <div class="pixel-panel settings-panel">
         <h2 class="panel-title">Настройки</h2>
 
         <div class="setting-group">
-          <div class="setting-label">Клавиши дорожек (слева направо)</div>
+          <div class="setting-label">Клавиши и смайлики дорожек</div>
           <div class="keybind-grid">
             ${[0, 1, 2, 3]
               .map(
                 (i) => `
-                <button type="button" class="pixel-btn keybind-btn" data-lane="${i}" style="--lane-color: ${LANE_COLORS[i]}">
+                <div class="lane-config-card" style="--lane-color: ${LANE_COLORS[i]}">
                   <span class="kb-lane">Полоса ${i + 1}</span>
-                  <span class="kb-key">?</span>
-                </button>
+                  <button type="button" class="pixel-btn keybind-btn" data-lane="${i}" title="Назначить клавишу для полосы ${i + 1}">
+                    <span class="kb-key">?</span>
+                  </button>
+                  <button type="button" class="pixel-btn lane-icon-btn" data-lane="${i}" title="Выбрать пиксельный смайлик для полосы ${i + 1}">
+                    <span class="lane-icon-slot"></span>
+                    <span class="lane-icon-name">Буква</span>
+                  </button>
+                </div>
               `,
               )
               .join('')}
           </div>
-          <div class="kb-hint">Нажмите на кнопку полосы, затем нужную клавишу (Esc — отмена).</div>
+
+          <div class="icon-presets-row" aria-label="Быстрые пресеты смайликов для TikTok">
+            ${LANE_ICON_PRESETS.map(
+              (preset) => `
+                <button type="button" class="pixel-btn chip-btn preset-chip-btn" data-preset="${preset.id}">
+                  ${preset.label}
+                </button>
+              `,
+            ).join('')}
+          </div>
+
+          <div class="icon-picker-drawer hidden" role="region" aria-label="Выбор пиксельного смайлика">
+            <div class="icon-picker-head">
+              <span class="icon-picker-title">Смайлик: Полоса 1</span>
+              <button type="button" class="pixel-btn chip-btn icon-picker-close" aria-label="Закрыть выбор смайлика">✕</button>
+            </div>
+            <div class="icon-picker-sections">
+              ${pickerSectionsHtml}
+            </div>
+          </div>
+
+          <div class="kb-hint">Нажмите верхнюю кнопку для клавиши (Esc — отмена) или нижнюю — чтобы заменить букву в игре на пиксельный смайлик (части тела для TikTok-челленджей!).</div>
         </div>
 
         <div class="setting-group">
@@ -104,6 +174,11 @@ export class SettingsModal {
     `;
 
     this.keyBtns = Array.from(this.el.querySelectorAll('.keybind-btn'));
+    this.iconBtns = Array.from(this.el.querySelectorAll('.lane-icon-btn'));
+    this.presetBtns = Array.from(this.el.querySelectorAll('.preset-chip-btn'));
+    this.pickerDrawer = this.el.querySelector('.icon-picker-drawer')!;
+    this.pickerTitle = this.el.querySelector('.icon-picker-title')!;
+    this.choiceBtns = Array.from(this.el.querySelectorAll('.icon-choice-btn'));
     this.volumeSlider = this.el.querySelector('.volume-slider')!;
     this.volumeVal = this.el.querySelector('.volume-val')!;
     this.offsetSlider = this.el.querySelector('.offset-slider')!;
@@ -115,6 +190,43 @@ export class SettingsModal {
 
     this.keyBtns.forEach((btn, idx) => {
       btn.addEventListener('click', () => this.beginCapture(idx));
+    });
+
+    this.iconBtns.forEach((btn, idx) => {
+      btn.addEventListener('click', () => this.toggleIconPicker(idx));
+    });
+
+    this.presetBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const presetId = btn.dataset.preset;
+        const preset = LANE_ICON_PRESETS.find((p) => p.id === presetId);
+        if (!preset) return;
+        this.settings.laneIcons = [...preset.icons] as [
+          LaneIconId,
+          LaneIconId,
+          LaneIconId,
+          LaneIconId,
+        ];
+        this.syncUi();
+        this.callbacks.onChange(this.cloneSettings());
+      });
+    });
+
+    this.el.querySelector('.icon-picker-close')!.addEventListener('click', () => {
+      this.editingIconLane = null;
+      this.syncUi();
+    });
+
+    this.choiceBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (this.editingIconLane === null) return;
+        const iconId = btn.dataset.icon as LaneIconId | undefined;
+        if (!iconId) return;
+        this.settings.laneIcons[this.editingIconLane] = iconId;
+        this.editingIconLane = null;
+        this.syncUi();
+        this.callbacks.onChange(this.cloneSettings());
+      });
     });
 
     this.volumeSlider.addEventListener('input', () => {
@@ -153,6 +265,7 @@ export class SettingsModal {
 
     this.el.querySelector('.reset-btn')!.addEventListener('click', () => {
       this.cancelCapture();
+      this.editingIconLane = null;
       this.settings = getDefaultSettings();
       this.proxyStatus.classList.add('hidden');
       this.syncUi();
@@ -161,16 +274,24 @@ export class SettingsModal {
 
     this.el.querySelector('.back-btn')!.addEventListener('click', () => {
       this.cancelCapture();
+      this.editingIconLane = null;
       this.callbacks.onClose();
     });
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
         this.cancelCapture();
+        this.editingIconLane = null;
         this.callbacks.onClose();
       }
     });
 
+    this.syncUi();
+  }
+
+  private toggleIconPicker(lane: number): void {
+    this.cancelCapture();
+    this.editingIconLane = this.editingIconLane === lane ? null : lane;
     this.syncUi();
   }
 
@@ -198,6 +319,7 @@ export class SettingsModal {
     return {
       ...this.settings,
       keybinds: [...this.settings.keybinds] as [string, string, string, string],
+      laneIcons: [...this.settings.laneIcons] as [LaneIconId, LaneIconId, LaneIconId, LaneIconId],
     };
   }
 
@@ -212,6 +334,42 @@ export class SettingsModal {
         btn.classList.remove('is-capturing');
       }
     });
+
+    this.iconBtns.forEach((btn, idx) => {
+      const iconId = this.settings.laneIcons[idx] ?? 'key';
+      const meta = getPixelIconMeta(iconId);
+      const slot = btn.querySelector('.lane-icon-slot')!;
+      const name = btn.querySelector('.lane-icon-name')!;
+      const url = getPixelIconDataUrl(iconId);
+      if (url) {
+        slot.innerHTML = `<img class="lane-icon-preview" src="${url}" alt="${meta.label}" width="28" height="28" />`;
+      } else {
+        slot.innerHTML = `<span class="lane-icon-letter">Aa</span>`;
+      }
+      name.textContent = meta.shortLabel;
+      btn.classList.toggle('is-open', this.editingIconLane === idx);
+    });
+
+    this.presetBtns.forEach((btn) => {
+      const preset = LANE_ICON_PRESETS.find((p) => p.id === btn.dataset.preset);
+      const isMatch = Boolean(
+        preset && preset.icons.every((id, idx) => this.settings.laneIcons[idx] === id),
+      );
+      btn.classList.toggle('is-active', isMatch);
+    });
+
+    if (this.editingIconLane !== null) {
+      const currentIcon = this.settings.laneIcons[this.editingIconLane] ?? 'key';
+      this.pickerDrawer.classList.remove('hidden');
+      this.pickerDrawer.style.setProperty('--lane-color', LANE_COLORS[this.editingIconLane]);
+      this.pickerTitle.textContent = `Смайлик: Полоса ${this.editingIconLane + 1}`;
+      this.choiceBtns.forEach((btn) => {
+        btn.classList.toggle('is-selected', btn.dataset.icon === currentIcon);
+      });
+    } else {
+      this.pickerDrawer.classList.add('hidden');
+    }
+
     this.volumeSlider.value = String(Math.round(this.settings.volume * 100));
     this.volumeVal.textContent = `${Math.round(this.settings.volume * 100)}%`;
     this.offsetSlider.value = String(this.settings.audioOffsetMs);
@@ -223,6 +381,7 @@ export class SettingsModal {
   }
 
   private beginCapture(lane: number): void {
+    this.editingIconLane = null;
     this.capturingLane = lane;
     this.syncUi();
     window.removeEventListener('keydown', this.handleCaptureKey, true);
@@ -262,14 +421,18 @@ export class SettingsModal {
     this.settings = {
       ...current,
       keybinds: [...current.keybinds] as [string, string, string, string],
+      laneIcons: [...current.laneIcons] as [LaneIconId, LaneIconId, LaneIconId, LaneIconId],
     };
     this.cancelCapture();
+    this.editingIconLane = null;
     this.proxyStatus.classList.add('hidden');
+    this.syncUi();
     this.el.classList.remove('hidden');
   }
 
   public close(): void {
     this.cancelCapture();
+    this.editingIconLane = null;
     this.el.classList.add('hidden');
   }
 }

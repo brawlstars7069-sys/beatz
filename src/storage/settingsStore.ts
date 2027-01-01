@@ -1,8 +1,15 @@
 import { DEFAULT_KEYBINDS, LANE_COUNT } from '../config/constants';
-import type { Settings } from '../types/game';
+import { isValidLaneIconId } from '../render/pixelIcons';
+import type { LaneIconId, Settings } from '../types/game';
 
 const STORAGE_KEY = 'beatz_settings_v1';
 export const LOCAL_PROXY_URL = 'http://127.0.0.1:8787';
+export const DEFAULT_LANE_ICONS: [LaneIconId, LaneIconId, LaneIconId, LaneIconId] = [
+  'key',
+  'key',
+  'key',
+  'key',
+];
 
 function getDefaultProxyUrl(): string {
   try {
@@ -21,6 +28,7 @@ function getDefaultProxyUrl(): string {
 export function getDefaultSettings(): Settings {
   return {
     keybinds: [...DEFAULT_KEYBINDS] as [string, string, string, string],
+    laneIcons: [...DEFAULT_LANE_ICONS] as [LaneIconId, LaneIconId, LaneIconId, LaneIconId],
     volume: 0.75,
     audioOffsetMs: 0,
     reducedEffects: false,
@@ -48,6 +56,15 @@ export function loadSettings(): Settings {
         ? (keybinds as [string, string, string, string])
         : defaults.keybinds;
 
+    const laneIcons: [LaneIconId, LaneIconId, LaneIconId, LaneIconId] =
+      Array.isArray(parsed.laneIcons) && parsed.laneIcons.length === LANE_COUNT
+        ? ([0, 1, 2, 3].map((idx) =>
+            isValidLaneIconId(parsed.laneIcons![idx])
+              ? parsed.laneIcons![idx]
+              : defaults.laneIcons[idx],
+          ) as [LaneIconId, LaneIconId, LaneIconId, LaneIconId])
+        : [...defaults.laneIcons];
+
     const volume =
       typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
         ? Math.min(1, Math.max(0, parsed.volume))
@@ -70,6 +87,7 @@ export function loadSettings(): Settings {
 
     return {
       keybinds: finalKeybinds,
+      laneIcons,
       volume,
       audioOffsetMs,
       reducedEffects,

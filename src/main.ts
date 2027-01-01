@@ -452,6 +452,7 @@ class BeatZApp {
         dyn,
         this.loadedAudio?.info.coverTheme,
         this.settings.reducedEffects,
+        this.settings.laneIcons,
       );
       this.ctx.restore();
     }

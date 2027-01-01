@@ -63,8 +63,36 @@ export interface Chart {
   transitions?: TrackTransition[];
 }
 
+export type LaneIconId =
+  | 'key'
+  | 'clap'
+  | 'hand_left'
+  | 'hand_right'
+  | 'fist'
+  | 'snap'
+  | 'point_up'
+  | 'biceps'
+  | 'foot_left'
+  | 'foot_right'
+  | 'stomp'
+  | 'knee'
+  | 'jump'
+  | 'head'
+  | 'eyes'
+  | 'nose'
+  | 'lips'
+  | 'tongue'
+  | 'ear'
+  | 'chest'
+  | 'hips'
+  | 'heart'
+  | 'fire'
+  | 'skull'
+  | 'star';
+
 export interface Settings {
   keybinds: [string, string, string, string];
+  laneIcons: [LaneIconId, LaneIconId, LaneIconId, LaneIconId];
   volume: number; // 0..1
   audioOffsetMs: number; // -200..+200
   reducedEffects: boolean;
